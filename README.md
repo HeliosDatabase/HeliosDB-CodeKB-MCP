@@ -400,6 +400,10 @@ publishable to crates.io for any downstream consumer; this binary
 holds the MCP packaging, transport, and per-source KB-location
 ergonomics.
 
+## MCP Registry
+
+- MCP Registry name: `mcp-name: io.github.HeliosDatabase/heliosdb-codekb-mcp`
+
 ## License
 
 Apache-2.0 — see [LICENSE](LICENSE).
