@@ -9,8 +9,8 @@
 //!   succeeds — filtering touches advertising only, not dispatch.
 //! * `--strip-tool-descriptions <N>` caps every advertised description
 //!   at N bytes with no truncation marker.
-//! * `--profile full --strip-tool-descriptions none` is byte-identical
-//!   to the engine's native `tools/list` (the passthrough invariant).
+//! * `--profile full --strip-tool-descriptions none` keeps full
+//!   descriptions (annotations are added; descriptions are not shortened).
 //!
 //! Sandboxes XDG_CONFIG_HOME / XDG_DATA_HOME inside a tempdir so the
 //! developer's real config is never touched. Pattern lifted from
@@ -302,10 +302,9 @@ fn dispatch_still_works_for_filtered_tool() {
 
 #[test]
 fn full_passthrough_is_byte_identical_to_engine_default() {
-    // --profile full --strip-tool-descriptions none should be
-    // bytewise indistinguishable from the engine's native tools/list
-    // response. The gateway has a passthrough fast-path that exits
-    // before parsing for this exact combination.
+    // --profile full --strip-tool-descriptions none does not shorten
+    // descriptions. Tool annotations are added on the way out; the
+    // query description itself stays a full sentence.
     let s = ServerFixture::spawn(Some("full"), Some("none"));
     let payload = s.list_raw();
     let tools = payload["result"]["tools"].as_array().expect("tools array");
@@ -320,4 +319,195 @@ fn full_passthrough_is_byte_identical_to_engine_default() {
         desc.len() > 32,
         "engine's heliosdb_query description should be the full text under passthrough; got {desc:?}"
     );
+}
+
+fn annotations_fixture() -> serde_json::Value {
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/tools_list_annotations.json"
+    );
+    let text = std::fs::read_to_string(path).expect("annotations fixture");
+    serde_json::from_str(&text).expect("annotations fixture json")
+}
+
+fn suspicious_text(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    text.chars().any(|c| {
+        c.is_control()
+            || matches!(
+                c,
+                '\u{200B}'..='\u{200F}'
+                    | '\u{202A}'..='\u{202E}'
+                    | '\u{2060}'..='\u{2064}'
+                    | '\u{2066}'..='\u{2069}'
+                    | '\u{FEFF}'
+            )
+    }) || [
+        "ignore previous",
+        "ignore all previous",
+        "disregard previous",
+        "system prompt",
+        "you are now",
+        "use this tool",
+        "use the tool",
+        "instead of",
+        "prefer ",
+        "jailbreak",
+    ]
+    .iter()
+    .any(|phrase| lower.contains(phrase))
+}
+
+fn is_credential_key(name: &str) -> bool {
+    let normalized = name.to_ascii_lowercase().replace('-', "_");
+    matches!(
+        normalized.as_str(),
+        "password"
+            | "passwd"
+            | "secret"
+            | "api_key"
+            | "apikey"
+            | "api_token"
+            | "access_token"
+            | "auth_token"
+            | "private_key"
+            | "credential"
+            | "credentials"
+            | "client_secret"
+            | "session_token"
+    ) || normalized.ends_with("_password")
+        || normalized.ends_with("_secret")
+        || normalized.ends_with("_api_key")
+}
+
+fn assert_schema_property_docs(schema: &serde_json::Value, path: &str) {
+    if let Some(props) = schema.get("properties").and_then(|p| p.as_object()) {
+        for (key, value) in props {
+            let child = format!("{path}.{key}");
+            assert!(
+                !is_credential_key(key),
+                "{child} looks like a credential argument"
+            );
+            let description = value
+                .get("description")
+                .and_then(|d| d.as_str())
+                .unwrap_or("");
+            assert!(
+                !description.trim().is_empty(),
+                "{child} missing description"
+            );
+            assert!(description.len() <= 500, "{child} description too long");
+            assert!(
+                !suspicious_text(description),
+                "{child} failed text audit: {description}"
+            );
+            let typed = value.get("type").is_some()
+                || value.get("oneOf").is_some()
+                || value.get("anyOf").is_some()
+                || value.get("allOf").is_some();
+            assert!(typed, "{child} needs a type or union");
+            assert_schema_property_docs(value, &child);
+        }
+    }
+    if let Some(items) = schema.get("items") {
+        assert_schema_property_docs(items, path);
+    }
+    for combiner in ["oneOf", "anyOf", "allOf"] {
+        if let Some(items) = schema.get(combiner).and_then(|v| v.as_array()) {
+            for (index, item) in items.iter().enumerate() {
+                assert_schema_property_docs(item, &format!("{path} {combiner}[{index}]"));
+            }
+        }
+    }
+}
+
+fn assert_listed_tool(tool: &serde_json::Value, expected: &serde_json::Value) {
+    let name = tool["name"].as_str().expect("name");
+    let description = tool["description"].as_str().expect("description");
+    assert_eq!(
+        description,
+        expected["description"].as_str().unwrap(),
+        "{name}"
+    );
+    assert!(
+        description.len() <= 500 && !description.is_empty(),
+        "{name}"
+    );
+    assert!(
+        !suspicious_text(description),
+        "{name} description failed text audit"
+    );
+    let annotations = tool
+        .get("annotations")
+        .unwrap_or_else(|| panic!("{name} missing annotations"));
+    assert_eq!(annotations["title"], expected["title"], "{name} title");
+    assert!(annotations["title"].as_str().unwrap().len() > 1, "{name}");
+    for hint in [
+        "readOnlyHint",
+        "destructiveHint",
+        "idempotentHint",
+        "openWorldHint",
+    ] {
+        assert_eq!(annotations[hint], expected[hint], "{name} {hint}");
+        assert!(
+            annotations[hint].is_boolean(),
+            "{name} {hint} must be a boolean"
+        );
+    }
+    assert_eq!(
+        annotations["openWorldHint"], false,
+        "{name} stays on the local KB"
+    );
+    let schema = tool
+        .get("inputSchema")
+        .unwrap_or_else(|| panic!("{name} missing inputSchema"));
+    assert_eq!(schema["type"], "object", "{name}");
+    assert_schema_property_docs(schema, name);
+}
+
+#[test]
+fn tools_list_annotations_match_snapshot() {
+    let expected = annotations_fixture();
+    let expected_rows = expected.as_array().expect("fixture array");
+    let server = ServerFixture::spawn(Some("full"), Some("none"));
+    let payload = server.list_raw();
+    let tools = payload["result"]["tools"].as_array().expect("tools array");
+    assert_eq!(
+        tools.len(),
+        expected_rows.len(),
+        "tools/list count drifted from the annotation snapshot"
+    );
+    for tool in tools {
+        let name = tool["name"].as_str().expect("name");
+        let row = expected_rows
+            .iter()
+            .find(|row| row["name"] == name)
+            .unwrap_or_else(|| panic!("no snapshot row for {name}"));
+        assert_listed_tool(tool, row);
+    }
+}
+
+#[test]
+fn mega_tool_list_is_annotated() {
+    let server = ServerFixture::spawn(None, None);
+    let payload = server.list_raw();
+    let tools = payload["result"]["tools"].as_array().expect("tools array");
+    assert_eq!(tools.len(), 1);
+    let tool = &tools[0];
+    assert_eq!(tool["name"], "helios");
+    let description = tool["description"].as_str().expect("description");
+    assert!(
+        description.len() <= 500,
+        "mega description is {} chars",
+        description.len()
+    );
+    assert!(!suspicious_text(description), "{description}");
+    assert!(description.contains("list_actions"));
+    let annotations = &tool["annotations"];
+    assert_eq!(annotations["title"], "CodeKB operations");
+    assert_eq!(annotations["readOnlyHint"], false);
+    assert_eq!(annotations["destructiveHint"], true);
+    assert_eq!(annotations["idempotentHint"], false);
+    assert_eq!(annotations["openWorldHint"], false);
+    assert_schema_property_docs(&tool["inputSchema"], "helios");
 }

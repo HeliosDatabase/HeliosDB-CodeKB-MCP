@@ -19,6 +19,10 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  # GCC 15 no longer includes <cstdint> transitively. RocksDB 8.10
+  # (librocksdb-sys) uses uint64_t without including that header, so
+  # force the include for every C++ translation unit.
+  CXXFLAGS: -include cstdint
 
 jobs:
   fmt:

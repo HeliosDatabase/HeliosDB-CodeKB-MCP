@@ -37,6 +37,7 @@ mod kb;
 mod linker;
 mod mcp_trim;
 mod quality;
+mod tool_meta;
 mod wrappers;
 
 use config::Config;
@@ -643,27 +644,25 @@ async fn serve(
         strip_desc,
         max_tool_result_bytes,
         mega_tool,
+        // HTTP always injects plugin wrappers, including the full+none
+        // combination. Stdio full+none used to skip the gateway; it still
+        // skips injection and plugin dispatch, but tools/list is annotated.
+        inject_plugin_tools: true,
     };
 
     match http {
         None => {
-            // Pass-through fast path: no filtering, no shortening, no
-            // result trimming → use the engine's loop unchanged.
-            if gateway_cfg.is_passthrough() {
-                tracing::info!("starting MCP stdio server (engine loop, no gateway rewrite)");
-                let mut server = heliosdb_nano::mcp::McpServer::new(db);
-                server
-                    .run()
-                    .await
-                    .map_err(|e| anyhow::anyhow!("MCP server failed: {e}"))
-            } else {
-                tracing::info!(
-                    profile = gateway_cfg.profile.as_str(),
-                    cap = max_tool_result_bytes,
-                    "starting MCP stdio server (plugin gateway loop)"
-                );
-                stdio_loop_with_gateway(db.as_ref(), &gateway_cfg).await
+            let mut stdio_cfg = gateway_cfg;
+            if stdio_cfg.is_passthrough() {
+                stdio_cfg.inject_plugin_tools = false;
             }
+            tracing::info!(
+                profile = stdio_cfg.profile.as_str(),
+                inject_plugin_tools = stdio_cfg.inject_plugin_tools,
+                cap = max_tool_result_bytes,
+                "starting MCP stdio server (plugin gateway loop)"
+            );
+            stdio_loop_with_gateway(db, &stdio_cfg).await
         }
         Some(addr) => {
             ensure_loopback_http_bind(addr)?;
@@ -734,10 +733,7 @@ fn resolve_mega_tool(cli_mega_tool: Option<bool>, cli_profile: Option<&str>, cfg
     // Preserve explicit profile-mode intent. Existing users that saved
     // [serve] profile = "minimal|standard|full" keep seeing a per-tool
     // catalogue unless they opt into mega_tool.
-    if cli_profile.is_some() || cfg.serve.profile.is_some() {
-        return false;
-    }
-    true
+    !(cli_profile.is_some() || cfg.serve.profile.is_some())
 }
 
 /// Per-serve gateway config. Cheap to clone (`Copy` on the inner enums,
@@ -748,14 +744,18 @@ struct GatewayCfg {
     strip_desc: mcp_trim::StripDescMode,
     max_tool_result_bytes: usize,
     mega_tool: bool,
+    /// When false, `tools/list` is not extended with plugin wrappers and
+    /// `tools/call` is not short-circuited to plugin handlers. Stdio
+    /// full+none keeps the engine catalogue and dispatch, then annotates
+    /// whatever the engine advertised.
+    inject_plugin_tools: bool,
 }
 
 impl GatewayCfg {
-    /// `true` when no rewrites are needed AND the plugin has no
-    /// wrappers to inject — the engine's loop / router can serve
-    /// directly. Mega-tool mode is never a passthrough — the
-    /// gateway has to replace `tools/list` and route every
-    /// `helios(action, args)` call.
+    /// `true` when no catalogue filtering, description shortening, or
+    /// result trimming is requested and mega-tool mode is off. Stdio
+    /// then keeps the engine tool list and dispatch. `tools/list` is
+    /// still annotated. HTTP keeps injecting plugin wrappers.
     fn is_passthrough(&self) -> bool {
         !self.mega_tool
             && self.profile == mcp_trim::Profile::Full
@@ -772,9 +772,12 @@ impl GatewayCfg {
 /// * mega-tool mode: replace the entire result.tools array with the
 ///   single `helios` descriptor — bypasses the engine catalogue
 ///   entirely (smallest payload).
-/// * normal mode: engine → inject plugin wrappers → profile filter +
-///   description strip. Injection comes BEFORE filtering so the
-///   profile's allow list applies symmetrically to plugin and engine.
+/// * normal mode: engine → optional plugin wrappers → annotations and
+///   schema descriptions → profile filter + description strip.
+///   Injection comes BEFORE filtering so the profile's allow list
+///   applies symmetrically to plugin and engine tools. Enrichment
+///   comes BEFORE stripping so `--strip-tool-descriptions` still
+///   shortens the final description text.
 fn apply_gateway_rewrite(json: &str, method: &str, cfg: &GatewayCfg) -> String {
     match method {
         "tools/list" if cfg.mega_tool => {
@@ -789,11 +792,17 @@ fn apply_gateway_rewrite(json: &str, method: &str, cfg: &GatewayCfg) -> String {
                     serde_json::Value::Array(vec![wrappers::mega_tool_descriptor()]),
                 );
             }
-            serde_json::to_string(&parsed).unwrap_or_else(|_| json.to_string())
+            let listed = serde_json::to_string(&parsed).unwrap_or_else(|_| json.to_string());
+            tool_meta::enrich_tools_list_wire(&listed)
         }
         "tools/list" => {
-            let with_wrappers = wrappers::inject_into_tools_list(json, cfg.profile);
-            mcp_trim::trim_tools_list_wire(&with_wrappers, cfg.profile, cfg.strip_desc)
+            let listed = if cfg.inject_plugin_tools {
+                wrappers::inject_into_tools_list(json, cfg.profile)
+            } else {
+                json.to_string()
+            };
+            let enriched = tool_meta::enrich_tools_list_wire(&listed);
+            mcp_trim::trim_tools_list_wire(&enriched, cfg.profile, cfg.strip_desc)
         }
         "tools/call" if cfg.max_tool_result_bytes > 0 => {
             mcp_trim::trim_rpc_response_wire(json, cfg.max_tool_result_bytes)
@@ -927,7 +936,7 @@ fn build_http_gateway_router(db: Arc<EmbeddedDatabase>, cfg: GatewayCfg) -> axum
                 .into_response();
         }
 
-        let out = if method == "tools/call" {
+        let out = if method == "tools/call" && cfg.inject_plugin_tools {
             if let Some(name) = tools_call_name(&req.params) {
                 if let Some(result) = wrappers::dispatch(
                     state.db.as_ref(),
@@ -975,26 +984,89 @@ fn build_http_gateway_router(db: Arc<EmbeddedDatabase>, cfg: GatewayCfg) -> axum
 }
 
 /// Custom JSON-RPC stdio loop that mirrors `heliosdb_nano::mcp::McpServer::run`
-/// but post-processes every response through `crate::mcp_trim` before
-/// writing it to stdout. Used whenever the user has asked for any
-/// gateway-level rewrite — profile filtering, description shortening,
-/// or per-call result-body trimming.
+/// but post-processes every response through the plugin gateway before
+/// writing it to stdout.
 ///
-/// Caveats vs the engine's loop:
-///
-/// * No streaming-progress dispatch (the engine's loop has a special
-///   path for `tools/call` with `_meta.progressToken` that emits
-///   `notifications/progress` mid-call). The bench workload doesn't
-///   use progress tokens, and the gateway mode is opt-out (the
-///   `GatewayCfg::is_passthrough()` branch in `serve()` keeps the
-///   engine's loop when no rewrites are needed). If a request
-///   includes a progressToken we still serve it — just synchronously,
-///   with the rewrite applied to the final response (no per-chunk
-///   streaming notifications).
-/// * `initialized` / `notifications/initialized` notifications are no-ops,
-///   same as the engine.
+/// When `inject_plugin_tools` is false (stdio `--profile full` with
+/// description stripping off and no result cap), plugin tools are not
+/// injected or dispatched, and `tools/call` progress tokens stream the
+/// same `notifications/progress` lines as the engine loop. Other modes
+/// answer progress-token calls synchronously, then trim the final
+/// response. `initialized` notifications are no-ops, same as the engine.
+fn progress_token(params: &serde_json::Value) -> Option<serde_json::Value> {
+    let token = params.get("_meta")?.get("progressToken")?;
+    if token.is_string() || token.is_number() {
+        Some(token.clone())
+    } else {
+        None
+    }
+}
+
+async fn stream_engine_tool_call(
+    stdout: &mut std::io::Stdout,
+    db: Arc<heliosdb_nano::EmbeddedDatabase>,
+    id: serde_json::Value,
+    name: Option<String>,
+    args: serde_json::Value,
+    token: serde_json::Value,
+) -> Result<()> {
+    use std::io::Write;
+
+    let Some(name) = name else {
+        let err = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": { "code": -32000, "message": "tools/call requires 'name'" }
+        });
+        writeln!(stdout, "{err}")
+            .and_then(|()| stdout.flush())
+            .map_err(|e| anyhow::anyhow!("stdout write failed: {e}"))?;
+        return Ok(());
+    };
+
+    let (mut rx, handle) = heliosdb_nano::mcp::streaming::call_tool_streaming(Some(db), name, args);
+    while let Some(ev) = rx.recv().await {
+        let mut params = serde_json::json!({
+            "progressToken": token,
+            "progress": ev.progress,
+        });
+        if let Some(total) = ev.total {
+            if let Some(obj) = params.as_object_mut() {
+                obj.insert("total".into(), serde_json::Value::from(total));
+            }
+        }
+        if let Some(msg) = ev.message {
+            if let Some(obj) = params.as_object_mut() {
+                obj.insert("message".into(), serde_json::Value::String(msg));
+            }
+        }
+        let notif = serde_json::json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/progress",
+            "params": params,
+        });
+        writeln!(stdout, "{notif}")
+            .and_then(|()| stdout.flush())
+            .map_err(|e| anyhow::anyhow!("stdout write failed: {e}"))?;
+    }
+
+    let outcome = handle.await.unwrap_or_else(|e| {
+        heliosdb_nano::mcp::tools::ToolOutcome::err(format!("tool task panicked: {e}"))
+    });
+    let resp = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "result": {
+            "isError": outcome.is_error,
+            "content": [{ "type": "text", "text": outcome.payload.to_string() }]
+        }
+    });
+    writeln!(stdout, "{resp}")
+        .and_then(|()| stdout.flush())
+        .map_err(|e| anyhow::anyhow!("stdout write failed: {e}"))
+}
 async fn stdio_loop_with_gateway(
-    db: &heliosdb_nano::EmbeddedDatabase,
+    db: Arc<heliosdb_nano::EmbeddedDatabase>,
     cfg: &GatewayCfg,
 ) -> Result<()> {
     use heliosdb_nano::mcp::rpc::{handle_rpc_with_db, RpcRequest, RpcResponse};
@@ -1045,8 +1117,23 @@ async fn stdio_loop_with_gateway(
         let method = req.method.clone();
         let id = req.id.clone().unwrap_or(serde_json::Value::Null);
 
+        // Engine-loop compatibility: when plugin tools are not injected,
+        // stream progress tokens the way `McpServer::run` does.
+        if !cfg.inject_plugin_tools && method == "tools/call" {
+            if let Some(token) = progress_token(&req.params) {
+                let name = tools_call_name(&req.params).map(str::to_string);
+                let args = req
+                    .params
+                    .get("arguments")
+                    .cloned()
+                    .unwrap_or(serde_json::Value::Null);
+                stream_engine_tool_call(&mut stdout, db.clone(), id, name, args, token).await?;
+                continue;
+            }
+        }
+
         // 1. Mega-tool short-circuit (--mega-tool only).
-        if let Some(mega_resp) = mega_tool_dispatch(db, &req, cfg) {
+        if let Some(mega_resp) = mega_tool_dispatch(db.as_ref(), &req, cfg) {
             writeln!(stdout, "{mega_resp}")
                 .and_then(|()| stdout.flush())
                 .map_err(|e| anyhow::anyhow!("stdout write failed: {e}"))?;
@@ -1055,11 +1142,13 @@ async fn stdio_loop_with_gateway(
 
         // 2. Plugin-wrapper short-circuit: if this is a tools/call
         //    for a wrapper name, dispatch in-process and skip the
-        //    engine. Otherwise fall through to the engine.
-        let out_line = if method == "tools/call" {
+        //    engine. Otherwise fall through to the engine. Skipped
+        //    when `inject_plugin_tools` is false so unlisted plugin
+        //    names still reach the engine.
+        let out_line = if method == "tools/call" && cfg.inject_plugin_tools {
             if let Some(name) = tools_call_name(&req.params) {
                 if let Some(result) = wrappers::dispatch(
-                    db,
+                    db.as_ref(),
                     name,
                     req.params
                         .get("arguments")
@@ -1070,17 +1159,17 @@ async fn stdio_loop_with_gateway(
                         Err(msg) => plugin_handler_error_response(id, msg),
                     }
                 } else {
-                    let resp: RpcResponse = handle_rpc_with_db(db, req);
+                    let resp: RpcResponse = handle_rpc_with_db(db.as_ref(), req);
                     let json = serde_json::to_string(&resp).unwrap_or_default();
                     apply_gateway_rewrite(&json, &method, cfg)
                 }
             } else {
-                let resp: RpcResponse = handle_rpc_with_db(db, req);
+                let resp: RpcResponse = handle_rpc_with_db(db.as_ref(), req);
                 let json = serde_json::to_string(&resp).unwrap_or_default();
                 apply_gateway_rewrite(&json, &method, cfg)
             }
         } else {
-            let resp: RpcResponse = handle_rpc_with_db(db, req);
+            let resp: RpcResponse = handle_rpc_with_db(db.as_ref(), req);
             let json = match serde_json::to_string(&resp) {
                 Ok(j) => j,
                 Err(e) => {

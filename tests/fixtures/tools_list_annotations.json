@@ -1,0 +1,317 @@
+[
+  {
+    "description": "Route a natural-language repository question and return a compact answer card with supporting evidence.",
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "name": "helios_ask",
+    "openWorldHint": false,
+    "readOnlyHint": true,
+    "title": "Ask the knowledge base"
+  },
+  {
+    "description": "Structural diff of symbols in one file between two points in history.",
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "name": "helios_ast_diff",
+    "openWorldHint": false,
+    "readOnlyHint": true,
+    "title": "AST diff"
+  },
+  {
+    "description": "Return the child text chunks of one documentation section.",
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "name": "helios_doc_drill",
+    "openWorldHint": false,
+    "readOnlyHint": true,
+    "title": "Document section"
+  },
+  {
+    "description": "Look up ingested documentation by exact path or by a section search query.",
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "name": "helios_doc_lookup",
+    "openWorldHint": false,
+    "readOnlyHint": true,
+    "title": "Document lookup"
+  },
+  {
+    "description": "Look up an ingested file by exact repository path or by a filename or path query.",
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "name": "helios_file_lookup",
+    "openWorldHint": false,
+    "readOnlyHint": true,
+    "title": "File lookup"
+  },
+  {
+    "description": "Summarize structural symbol changes (added, removed, and moved) between two commits.",
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "name": "helios_git_summary",
+    "openWorldHint": false,
+    "readOnlyHint": true,
+    "title": "Structural git summary"
+  },
+  {
+    "description": "Search indexed nodes by seed text, then expand along graph edges up to a hop limit.",
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "name": "helios_graphrag_search",
+    "openWorldHint": false,
+    "readOnlyHint": true,
+    "title": "GraphRAG search"
+  },
+  {
+    "description": "Line-level diff of a symbol signature between two points in history.",
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "name": "helios_lsp_body_diff",
+    "openWorldHint": false,
+    "readOnlyHint": true,
+    "title": "Symbol body diff"
+  },
+  {
+    "description": "List callers or callees of a symbol up to a given depth.",
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "name": "helios_lsp_call_hierarchy",
+    "openWorldHint": false,
+    "readOnlyHint": true,
+    "title": "Call hierarchy"
+  },
+  {
+    "description": "Locate where a symbol is defined, with optional file and kind hints.",
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "name": "helios_lsp_definition",
+    "openWorldHint": false,
+    "readOnlyHint": true,
+    "title": "Go to definition"
+  },
+  {
+    "description": "List symbols defined in one indexed file, ordered by line.",
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "name": "helios_lsp_document_symbols",
+    "openWorldHint": false,
+    "readOnlyHint": true,
+    "title": "Document symbols"
+  },
+  {
+    "description": "Return the signature, documentation, and stored summary for a symbol.",
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "name": "helios_lsp_hover",
+    "openWorldHint": false,
+    "readOnlyHint": true,
+    "title": "Symbol hover"
+  },
+  {
+    "description": "List call and use sites of a symbol.",
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "name": "helios_lsp_references",
+    "openWorldHint": false,
+    "readOnlyHint": true,
+    "title": "Find references"
+  },
+  {
+    "description": "Compare a symbol's reference sites between two points in history.",
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "name": "helios_lsp_references_diff",
+    "openWorldHint": false,
+    "readOnlyHint": true,
+    "title": "References diff"
+  },
+  {
+    "description": "Rewrite a symbol name in stored source rows. Set dry_run to report edits without writing.",
+    "destructiveHint": true,
+    "idempotentHint": false,
+    "name": "helios_lsp_rename_apply",
+    "openWorldHint": false,
+    "readOnlyHint": false,
+    "title": "Apply rename"
+  },
+  {
+    "description": "Collect the definition and reference sites for a symbol rename. Does not change stored source.",
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "name": "helios_lsp_rename_preview",
+    "openWorldHint": false,
+    "readOnlyHint": true,
+    "title": "Preview rename"
+  },
+  {
+    "description": "Return matching documentation headings and one-line summaries, without chunk bodies.",
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "name": "helios_outline_first",
+    "openWorldHint": false,
+    "readOnlyHint": true,
+    "title": "Document outline"
+  },
+  {
+    "description": "List ingested files ranked by PageRank, with each file's top symbols.",
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "name": "helios_repo_summary",
+    "openWorldHint": false,
+    "readOnlyHint": true,
+    "title": "Repository summary"
+  },
+  {
+    "description": "Return one symbol's signature, short documentation, and a bounded list of callers and callees.",
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "name": "helios_symbol_card",
+    "openWorldHint": false,
+    "readOnlyHint": true,
+    "title": "Symbol card"
+  },
+  {
+    "description": "Create or replace an in-memory BM25 index from a list of document id and text pairs.",
+    "destructiveHint": true,
+    "idempotentHint": true,
+    "name": "heliosdb_bm25_index",
+    "openWorldHint": false,
+    "readOnlyHint": false,
+    "title": "Build BM25 index"
+  },
+  {
+    "description": "Create a copy-on-write branch from an existing branch.",
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "name": "heliosdb_branch_create",
+    "openWorldHint": false,
+    "readOnlyHint": false,
+    "title": "Create branch"
+  },
+  {
+    "description": "List every branch in the database.",
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "name": "heliosdb_branch_list",
+    "openWorldHint": false,
+    "readOnlyHint": true,
+    "title": "List branches"
+  },
+  {
+    "description": "Merge a source branch into a target branch.",
+    "destructiveHint": true,
+    "idempotentHint": false,
+    "name": "heliosdb_branch_merge",
+    "openWorldHint": false,
+    "readOnlyHint": false,
+    "title": "Merge branch"
+  },
+  {
+    "description": "Create a table with the given columns on a branch.",
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "name": "heliosdb_create_table",
+    "openWorldHint": false,
+    "readOnlyHint": false,
+    "title": "Create table"
+  },
+  {
+    "description": "Add one document id and text pair to an in-memory BM25 index, creating the index on first use.",
+    "destructiveHint": false,
+    "idempotentHint": false,
+    "name": "heliosdb_embed_and_store",
+    "openWorldHint": false,
+    "readOnlyHint": false,
+    "title": "Index one document"
+  },
+  {
+    "description": "Add one directed edge to the in-process graph store.",
+    "destructiveHint": false,
+    "idempotentHint": false,
+    "name": "heliosdb_graph_add_edge",
+    "openWorldHint": false,
+    "readOnlyHint": false,
+    "title": "Add graph edge"
+  },
+  {
+    "description": "Find a shortest path in the in-process graph using BFS, Dijkstra, or bidirectional BFS.",
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "name": "heliosdb_graph_path",
+    "openWorldHint": false,
+    "readOnlyHint": true,
+    "title": "Graph shortest path"
+  },
+  {
+    "description": "Walk the in-process graph from a start node, with an optional label filter and depth bound.",
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "name": "heliosdb_graph_traverse",
+    "openWorldHint": false,
+    "readOnlyHint": true,
+    "title": "Traverse graph"
+  },
+  {
+    "description": "Fuse BM25 scores with supplied vector hits using RRF, MMR, or weighted linear fusion.",
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "name": "heliosdb_hybrid_search",
+    "openWorldHint": false,
+    "readOnlyHint": true,
+    "title": "Hybrid search"
+  },
+  {
+    "description": "Insert one or more rows into a table.",
+    "destructiveHint": false,
+    "idempotentHint": false,
+    "name": "heliosdb_insert",
+    "openWorldHint": false,
+    "readOnlyHint": false,
+    "title": "Insert rows"
+  },
+  {
+    "description": "List user tables on a branch, omitting internal helios_* and mv_* tables.",
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "name": "heliosdb_list_tables",
+    "openWorldHint": false,
+    "readOnlyHint": true,
+    "title": "List tables"
+  },
+  {
+    "description": "Execute SQL against the embedded database and return rows as JSON arrays. INSERT, UPDATE, and DELETE are executed as writes.",
+    "destructiveHint": true,
+    "idempotentHint": false,
+    "name": "heliosdb_query",
+    "openWorldHint": false,
+    "readOnlyHint": false,
+    "title": "SQL query"
+  },
+  {
+    "description": "Return the column list of one table from the catalog.",
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "name": "heliosdb_schema",
+    "openWorldHint": false,
+    "readOnlyHint": true,
+    "title": "Table schema"
+  },
+  {
+    "description": "Run a vector-similarity search over a table that has an embedding column.",
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "name": "heliosdb_search",
+    "openWorldHint": false,
+    "readOnlyHint": true,
+    "title": "Vector search"
+  },
+  {
+    "description": "Run SQL with AS OF TIMESTAMP appended. The query executor still applies INSERT, UPDATE, and DELETE, so the call can write.",
+    "destructiveHint": true,
+    "idempotentHint": false,
+    "name": "heliosdb_time_travel",
+    "openWorldHint": false,
+    "readOnlyHint": false,
+    "title": "Time-travel query"
+  }
+]
