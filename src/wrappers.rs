@@ -270,15 +270,11 @@ pub fn mega_tool_descriptor() -> JsonValue {
         "ast_diff",
         "list_actions",
     ];
-    json!({
+    let mut tool = json!({
         "name": MEGA_TOOL_NAME,
-        "description": format!("One-tool gateway to the heliosdb-codekb MCP. \
-            Call with {{action: \"<name>\", args: {{...}}}}. Prefer file_lookup \
-            for exact paths, doc_lookup for README/docs, ask for broad repo \
-            questions, and repo_summary for portfolio/module maps. Available \
-            plugin actions: {plugin_actions}; plus engine passthrough names like \
-            lsp_definition, graphrag_search, query, ast_diff. Use list_actions \
-            only when the needed schema is unknown."),
+        "description": format!(
+            "Local code and documentation knowledge-base operations. The action field names the operation and args supplies its parameters. Plugin operations: {plugin_actions}. Engine operations: query, hybrid_search, graphrag_search, lsp_definition, lsp_references, lsp_call_hierarchy, lsp_hover, lsp_document_symbols, ast_diff. The list_actions operation returns each operation's argument schema."
+        ),
         "inputSchema": {
             "type": "object",
             "required": ["action"],
@@ -286,15 +282,17 @@ pub fn mega_tool_descriptor() -> JsonValue {
                 "action": {
                     "type": "string",
                     "enum": action_enum,
-                    "description": "Sub-action name. See list_actions for schemas."
+                    "description": "Operation name. list_actions returns the argument schema for each operation."
                 },
                 "args": {
                     "type": "object",
-                    "description": "Action arguments (action-specific)."
+                    "description": "Arguments for the selected operation. Omitted when the operation takes none."
                 }
             }
         }
-    })
+    });
+    crate::tool_meta::decorate_tool(&mut tool);
+    tool
 }
 
 fn plugin_action_names() -> Vec<&'static str> {
@@ -458,56 +456,56 @@ pub fn wrap_call_error(message: impl Into<String>) -> JsonValue {
 pub const PLUGIN_TOOLS: &[ToolDesc] = &[
     ToolDesc {
         name: "helios_ask",
-        description: "Question router: returns a compact answer-card with evidence.",
+        description: crate::tool_meta::DESC_ASK,
         input_schema: ask_schema,
         handler: ask_handler,
     },
     ToolDesc {
         name: "helios_repo_summary",
-        description: "PageRank-ranked file index w/ top symbols.",
+        description: crate::tool_meta::DESC_REPO_SUMMARY,
         input_schema: repo_summary_schema,
         handler: repo_summary_handler,
     },
     ToolDesc {
         name: "helios_file_lookup",
-        description: "Exact path/name lookup across ingested code and docs.",
+        description: crate::tool_meta::DESC_FILE_LOOKUP,
         input_schema: file_lookup_schema,
         handler: file_lookup_handler,
     },
     ToolDesc {
         name: "helios_doc_lookup",
-        description: "Exact doc path lookup or compact doc-section search.",
+        description: crate::tool_meta::DESC_DOC_LOOKUP,
         input_schema: doc_lookup_schema,
         handler: doc_lookup_handler,
     },
     ToolDesc {
         name: "helios_outline_first",
-        description: "Doc headings + 1-line summaries (no chunk bodies).",
+        description: crate::tool_meta::DESC_OUTLINE_FIRST,
         input_schema: outline_first_schema,
         handler: outline_first_handler,
     },
     ToolDesc {
         name: "helios_doc_drill",
-        description: "Expand one DocSection into its child chunks.",
+        description: crate::tool_meta::DESC_DOC_DRILL,
         input_schema: doc_drill_schema,
         handler: doc_drill_handler,
     },
     #[cfg(feature = "wrappers-semantic")]
     ToolDesc {
         name: "helios_semantic_filter",
-        description: "Filtered KNN: semantic + lang/kind/path predicates.",
+        description: crate::tool_meta::DESC_SEMANTIC_FILTER,
         input_schema: semantic_filter_schema,
         handler: semantic_filter_handler,
     },
     ToolDesc {
         name: "helios_git_summary",
-        description: "Structural diff (added/removed/moved/sig-changed) between two commits.",
+        description: crate::tool_meta::DESC_GIT_SUMMARY,
         input_schema: git_summary_schema,
         handler: git_summary_handler,
     },
     ToolDesc {
         name: "helios_symbol_card",
-        description: "Symbol card: sig + doc + ≤5 callers + ≤5 callees in one call.",
+        description: crate::tool_meta::DESC_SYMBOL_CARD,
         input_schema: symbol_card_schema,
         handler: symbol_card_handler,
     },
@@ -537,7 +535,7 @@ fn ask_schema() -> JsonValue {
                 "default": 1500,
                 "minimum": 200,
                 "maximum": 8000,
-                "description": "Approximate response budget. The server returns snippets/evidence inside this budget instead of arbitrary byte truncation."
+                "description": "Approximate response budget, in tokens. The server keeps snippets and evidence inside this budget. Defaults to 1500."
             }
         }
     })
@@ -597,8 +595,20 @@ fn file_lookup_schema() -> JsonValue {
                 "default": false,
                 "description": "Include compact content snippets. Off by default to avoid broad Read-style payloads."
             },
-            "max_matches": { "type": "integer", "default": 10, "minimum": 1, "maximum": 50 },
-            "budget_tokens": { "type": "integer", "default": 1200, "minimum": 200, "maximum": 8000 }
+            "max_matches": {
+                "type": "integer",
+                "default": 10,
+                "minimum": 1,
+                "maximum": 50,
+                "description": "Maximum files to return. Defaults to 10."
+            },
+            "budget_tokens": {
+                "type": "integer",
+                "default": 1200,
+                "minimum": 200,
+                "maximum": 8000,
+                "description": "Approximate maximum size of the returned card, in tokens. Defaults to 1200."
+            }
         }
     })
 }
@@ -615,9 +625,25 @@ fn doc_lookup_schema() -> JsonValue {
                 "type": "string",
                 "description": "Documentation search query. Uses exact doc tables first, then compact DocSection search."
             },
-            "include_content": { "type": "boolean", "default": false },
-            "max_matches": { "type": "integer", "default": 10, "minimum": 1, "maximum": 50 },
-            "budget_tokens": { "type": "integer", "default": 1200, "minimum": 200, "maximum": 8000 }
+            "include_content": {
+                "type": "boolean",
+                "default": false,
+                "description": "When true, include compact content snippets. Defaults to false."
+            },
+            "max_matches": {
+                "type": "integer",
+                "default": 10,
+                "minimum": 1,
+                "maximum": 50,
+                "description": "Maximum documents to return. Defaults to 10."
+            },
+            "budget_tokens": {
+                "type": "integer",
+                "default": 1200,
+                "minimum": 200,
+                "maximum": 8000,
+                "description": "Approximate maximum size of the returned card, in tokens. Defaults to 1200."
+            }
         }
     })
 }
@@ -627,9 +653,21 @@ fn outline_first_schema() -> JsonValue {
         "type": "object",
         "required": ["query"],
         "properties": {
-            "query": { "type": "string", "description": "Seed text matched against DocSection titles + text." },
-            "max_sections": { "type": "integer", "default": 20, "minimum": 1, "maximum": 100 },
-            "budget_tokens": { "type": "integer", "default": 1200, "minimum": 200, "maximum": 8000 }
+            "query": { "type": "string", "description": "Seed text matched against documentation section titles and text." },
+            "max_sections": {
+                "type": "integer",
+                "default": 20,
+                "minimum": 1,
+                "maximum": 100,
+                "description": "Maximum sections to return. Defaults to 20."
+            },
+            "budget_tokens": {
+                "type": "integer",
+                "default": 1200,
+                "minimum": 200,
+                "maximum": 8000,
+                "description": "Approximate maximum size of the returned card, in tokens. Defaults to 1200."
+            }
         }
     })
 }
@@ -639,9 +677,24 @@ fn doc_drill_schema() -> JsonValue {
         "type": "object",
         "required": ["section_id"],
         "properties": {
-            "section_id": { "type": "integer", "description": "node_id of the DocSection (from helios_outline_first)." },
-            "max_chunks": { "type": "integer", "default": 10, "minimum": 1, "maximum": 50 },
-            "budget_tokens": { "type": "integer", "default": 1500, "minimum": 200, "maximum": 12000 }
+            "section_id": {
+                "type": "integer",
+                "description": "Integer node_id of a documentation section."
+            },
+            "max_chunks": {
+                "type": "integer",
+                "default": 10,
+                "minimum": 1,
+                "maximum": 50,
+                "description": "Maximum child chunks to return. Defaults to 10."
+            },
+            "budget_tokens": {
+                "type": "integer",
+                "default": 1500,
+                "minimum": 200,
+                "maximum": 12000,
+                "description": "Approximate maximum size of the returned card, in tokens. Defaults to 1500."
+            }
         }
     })
 }
@@ -652,12 +705,27 @@ fn semantic_filter_schema() -> JsonValue {
         "type": "object",
         "required": ["query"],
         "properties": {
-            "query": { "type": "string" },
-            "k": { "type": "integer", "default": 5, "minimum": 1, "maximum": 50 },
+            "query": {
+                "type": "string",
+                "description": "Natural-language text compared with indexed symbols."
+            },
+            "k": {
+                "type": "integer",
+                "default": 5,
+                "minimum": 1,
+                "maximum": 50,
+                "description": "Maximum symbols to return. Defaults to 5."
+            },
             "where_lang": { "type": "string", "description": "Filter by symbol language (rust, python, …)." },
             "where_kind": { "type": "string", "description": "Filter by symbol kind (function, struct, …)." },
-            "where_path_glob": { "type": "string", "description": "Filter by file-path glob (e.g. src/storage/%)." },
-            "budget_tokens": { "type": "integer", "default": 1200, "minimum": 200, "maximum": 8000 }
+            "where_path_glob": { "type": "string", "description": "Filter by file-path glob, such as src/storage/%." },
+            "budget_tokens": {
+                "type": "integer",
+                "default": 1200,
+                "minimum": 200,
+                "maximum": 8000,
+                "description": "Approximate maximum size of the returned card, in tokens. Defaults to 1200."
+            }
         }
     })
 }
@@ -674,7 +742,13 @@ fn git_summary_schema() -> JsonValue {
                 "items": { "type": "string" },
                 "description": "Optional file-path filter. Empty = diff the whole tree."
             },
-            "budget_tokens": { "type": "integer", "default": 1500, "minimum": 200, "maximum": 12000 }
+            "budget_tokens": {
+                "type": "integer",
+                "default": 1500,
+                "minimum": 200,
+                "maximum": 12000,
+                "description": "Approximate maximum size of the returned card, in tokens. Defaults to 1500."
+            }
         }
     })
 }
@@ -688,14 +762,32 @@ fn symbol_card_schema() -> JsonValue {
                 "type": "string",
                 "description": "Symbol name. Bare name (`new`) or qualified (`MyType::new`); the engine resolves."
             },
-            "max_callers": { "type": "integer", "default": 5, "minimum": 0, "maximum": 50 },
-            "max_callees": { "type": "integer", "default": 5, "minimum": 0, "maximum": 50 },
+            "max_callers": {
+                "type": "integer",
+                "default": 5,
+                "minimum": 0,
+                "maximum": 50,
+                "description": "Maximum caller rows to return. Defaults to 5."
+            },
+            "max_callees": {
+                "type": "integer",
+                "default": 5,
+                "minimum": 0,
+                "maximum": 50,
+                "description": "Maximum callee rows to return. Defaults to 5."
+            },
             "fields": {
                 "type": "array",
                 "items": { "type": "string" },
                 "description": "Optional projection — when set, only these fields are returned. Choices: qualified, signature, doc1l, llm_summary, file, line, callers, callees. Omit for all fields."
             },
-            "budget_tokens": { "type": "integer", "default": 1200, "minimum": 200, "maximum": 8000 }
+            "budget_tokens": {
+                "type": "integer",
+                "default": 1200,
+                "minimum": 200,
+                "maximum": 8000,
+                "description": "Approximate maximum size of the returned card, in tokens. Defaults to 1200."
+            }
         }
     })
 }
@@ -2289,6 +2381,28 @@ mod tests {
                 "{}: schema needs `properties`",
                 t.name
             );
+            assert_property_descriptions(&s, t.name);
+        }
+    }
+
+    fn assert_property_descriptions(schema: &JsonValue, path: &str) {
+        if let Some(props) = schema.get("properties").and_then(|p| p.as_object()) {
+            for (key, value) in props {
+                let child = format!("{path}.{key}");
+                let description = value
+                    .get("description")
+                    .and_then(|d| d.as_str())
+                    .unwrap_or("");
+                assert!(
+                    !description.trim().is_empty(),
+                    "{child} needs a description"
+                );
+                assert!(value.get("type").is_some(), "{child} needs a type");
+                assert_property_descriptions(value, &child);
+            }
+        }
+        if let Some(items) = schema.get("items") {
+            assert_property_descriptions(items, path);
         }
     }
 

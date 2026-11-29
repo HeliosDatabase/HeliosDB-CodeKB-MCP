@@ -1,6 +1,7 @@
 # heliosdb-codekb-mcp
 
 [![HeliosDB CodeKB MCP server](https://glama.ai/mcp/servers/HeliosDatabase/HeliosDB-CodeKB-MCP/badges/score.svg)](https://glama.ai/mcp/servers/HeliosDatabase/HeliosDB-CodeKB-MCP)
+[![mcptry](https://mcptry.com/badge/io.github.HeliosDatabase/heliosdb-codekb-mcp)](https://mcptry.com/servers/io.github.HeliosDatabase/heliosdb-codekb-mcp)
 
 Local MCP server for code+docs knowledge bases. Embeds
 [HeliosDB-Nano](https://crates.io/crates/heliosdb-nano) as a Rust
