@@ -290,10 +290,7 @@ fn should_link_symbol(name: &str, def_count: usize) -> bool {
     let is_bare_lowercase = !name.contains("::")
         && !name.contains('.')
         && !name.bytes().any(|b| b.is_ascii_uppercase());
-    if is_bare_lowercase && def_count > MAX_BARE_LOWERCASE_DEFS {
-        return false;
-    }
-    true
+    !(is_bare_lowercase && def_count > MAX_BARE_LOWERCASE_DEFS)
 }
 
 fn emit_mentions(
