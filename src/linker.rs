@@ -59,15 +59,35 @@ const VALUES_PER_STATEMENT: usize = 500;
 /// bytes-per-row well under any reasonable WAL flush window.
 const STATEMENTS_PER_BATCH: usize = 50;
 
+const MIN_BARE_LOWERCASE_LEN: usize = 3;
+const MAX_BARE_LOWERCASE_DEFS: usize = 32;
+
 pub fn link_mentions_bulk(db: &EmbeddedDatabase) -> Result<LinkerStats> {
     let mut stats = LinkerStats::default();
 
+    // 0. Identify Markdown files so documentation heading titles aren't
+    //    mistaken for code symbols in prose. Query separately from
+    //    `_hdb_code_symbols` to stay immune to mid-session JOIN glitches.
+    let mut excluded_files: HashSet<i64> = HashSet::new();
+    if let Ok(file_rows) = db.query("SELECT node_id, lang FROM _hdb_code_files", &[]) {
+        for row in file_rows {
+            let Some(fid) = to_int(row.values.first()) else {
+                continue;
+            };
+            if let Some(lang) = as_string(row.values.get(1)) {
+                if lang.eq_ignore_ascii_case("markdown") || lang.eq_ignore_ascii_case("md") {
+                    excluded_files.insert(fid);
+                }
+            }
+        }
+    }
+
     // 1. qualified → Vec<symbol_id>. Case-sensitive: `Foo`/`foo`
-    //    shouldn't collide.
+    //    shouldn't collide. Exclude symbols belonging to Markdown files.
     let mut by_name: HashMap<String, Vec<i64>> = HashMap::new();
     for row in db
         .query(
-            "SELECT qualified, node_id FROM _hdb_code_symbols \
+            "SELECT qualified, node_id, file_id FROM _hdb_code_symbols \
              WHERE qualified IS NOT NULL AND qualified <> ''",
             &[],
         )
@@ -79,9 +99,37 @@ pub fn link_mentions_bulk(db: &EmbeddedDatabase) -> Result<LinkerStats> {
         let Some(sid) = to_int(row.values.get(1)) else {
             continue;
         };
+        if let Some(fid) = to_int(row.values.get(2)) {
+            if excluded_files.contains(&fid) {
+                continue;
+            }
+        }
         by_name.entry(name).or_default().push(sid);
     }
+    drop(excluded_files);
     if by_name.is_empty() {
+        return Ok(stats);
+    }
+
+    // Partition symbols after filtering high-ambiguity names:
+    // - skip `<= 2`-char symbol names (almost always local variables/prose words)
+    // - skip bare lowercase identifiers with `> 32` definitions (e.g. `new`, `get`, `run`)
+    // Fast path: needles made solely of `is_ident_char` bytes go into
+    // `ident_needles` and are matched in one linear O(|haystack|) token scan;
+    // any remaining non-ident needles fall back to `contains_whole_word`.
+    let mut ident_needles: HashMap<String, Vec<i64>> = HashMap::new();
+    let mut complex_needles: Vec<(String, Vec<i64>)> = Vec::new();
+    for (name, sym_ids) in by_name {
+        if !should_link_symbol(&name, sym_ids.len()) {
+            continue;
+        }
+        if name.bytes().all(is_ident_char) {
+            ident_needles.insert(name, sym_ids);
+        } else {
+            complex_needles.push((name, sym_ids));
+        }
+    }
+    if ident_needles.is_empty() && complex_needles.is_empty() {
         return Ok(stats);
     }
 
@@ -119,10 +167,9 @@ pub fn link_mentions_bulk(db: &EmbeddedDatabase) -> Result<LinkerStats> {
         }
     }
 
-    // 4. Text-bearing nodes. Whole-word match each qualified name
-    //    against `title || '\n' || text`, then collect (from, to)
-    //    pairs into a tempfile as we go so very large corpora can't
-    //    blow up the heap with pending SQL text.
+    // 4. Text-bearing nodes. Single-pass O(|haystack|) token scan for
+    //    `ident_needles`, plus `contains_whole_word` for any rare
+    //    non-identifier needles. Streams `(from, to)` pairs to a tempfile.
     let kind_list = TEXT_KINDS
         .iter()
         .map(|k| format!("'{k}'"))
@@ -141,26 +188,7 @@ pub fn link_mentions_bulk(db: &EmbeddedDatabase) -> Result<LinkerStats> {
     );
 
     let mut row_buf: Vec<(i64, i64)> = Vec::with_capacity(VALUES_PER_STATEMENT);
-    let flush_statement =
-        |buf: &mut Vec<(i64, i64)>, w: &mut BufWriter<std::fs::File>| -> Result<()> {
-            if buf.is_empty() {
-                return Ok(());
-            }
-            // INSERT INTO _hdb_graph_edges (from_node, to_node, edge_kind, weight) VALUES (a,b,'MENTIONS',1.0), ... ;\n
-            write!(
-                w,
-                "INSERT INTO _hdb_graph_edges (from_node, to_node, edge_kind, weight) VALUES "
-            )?;
-            for (i, (from, to)) in buf.iter().enumerate() {
-                if i > 0 {
-                    w.write_all(b", ")?;
-                }
-                write!(w, "({from}, {to}, 'MENTIONS', 1.0)")?;
-            }
-            w.write_all(b";\n")?;
-            buf.clear();
-            Ok(())
-        };
+    let mut matched_tokens: HashSet<&str> = HashSet::new();
 
     for row in db
         .query(
@@ -182,29 +210,53 @@ pub fn link_mentions_bulk(db: &EmbeddedDatabase) -> Result<LinkerStats> {
             continue;
         }
         let haystack = format!("{title}\n{text}");
+        matched_tokens.clear();
 
-        for (needle, sym_ids) in &by_name {
-            if needle.is_empty() {
-                continue;
+        if !ident_needles.is_empty() {
+            let bytes = haystack.as_bytes();
+            let mut i = 0usize;
+            while i < bytes.len() {
+                if !is_ident_char(bytes[i]) {
+                    i += 1;
+                    continue;
+                }
+                let start = i;
+                while i < bytes.len() && is_ident_char(bytes[i]) {
+                    i += 1;
+                }
+                // Safe UTF-8 slice: every byte in `start..i` is ASCII `is_ident_char`.
+                let tok = &haystack[start..i];
+                if let Some((needle_key, sym_ids)) = ident_needles.get_key_value(tok) {
+                    if matched_tokens.insert(needle_key.as_str()) {
+                        stats.candidates_seen += 1;
+                        emit_mentions(
+                            node_id,
+                            sym_ids,
+                            &code_to_graph,
+                            &mut seen,
+                            &mut row_buf,
+                            &mut stats,
+                            &mut writer,
+                        )?;
+                    }
+                }
             }
+        }
+
+        for (needle, sym_ids) in &complex_needles {
             if !contains_whole_word(&haystack, needle) {
                 continue;
             }
             stats.candidates_seen += 1;
-            for sid in sym_ids {
-                let Some(gid) = code_to_graph.get(sid) else {
-                    continue;
-                };
-                if !seen.insert((node_id, *gid)) {
-                    continue; // already present (either pre-existing or
-                              // emitted earlier in this pass)
-                }
-                row_buf.push((node_id, *gid));
-                stats.mentions_added += 1;
-                if row_buf.len() >= VALUES_PER_STATEMENT {
-                    flush_statement(&mut row_buf, &mut writer)?;
-                }
-            }
+            emit_mentions(
+                node_id,
+                sym_ids,
+                &code_to_graph,
+                &mut seen,
+                &mut row_buf,
+                &mut stats,
+                &mut writer,
+            )?;
         }
     }
     flush_statement(&mut row_buf, &mut writer)?;
@@ -215,18 +267,77 @@ pub fn link_mentions_bulk(db: &EmbeddedDatabase) -> Result<LinkerStats> {
         return Ok(stats);
     }
 
-    // 5. Apply pass: SET bulk_load_mode, read+execute in batches,
-    //    SET bulk_load_mode = false. Best-effort on the SET calls —
-    //    older engine versions don't recognise the setting; ingest
-    //    proceeds either way.
+    // 5. Apply pass: SET bulk_load_mode + helios.fk_validation = 'off',
+    //    read+execute in batches, then restore both settings cleanly.
     let bulk_enabled = db.execute("SET bulk_load_mode = true").is_ok();
+    let fk_disabled = db.execute("SET helios.fk_validation = 'off'").is_ok();
     let apply_result = apply_from_tempfile(db, tmp.path());
+    if fk_disabled {
+        let _ = db.execute("RESET helios.fk_validation");
+    }
     if bulk_enabled {
         let _ = db.execute("SET bulk_load_mode = false");
     }
     apply_result?;
 
     Ok(stats)
+}
+
+fn should_link_symbol(name: &str, def_count: usize) -> bool {
+    if name.len() < MIN_BARE_LOWERCASE_LEN {
+        return false;
+    }
+    let is_bare_lowercase = !name.contains("::")
+        && !name.contains('.')
+        && !name.bytes().any(|b| b.is_ascii_uppercase());
+    if is_bare_lowercase && def_count > MAX_BARE_LOWERCASE_DEFS {
+        return false;
+    }
+    true
+}
+
+fn emit_mentions(
+    node_id: i64,
+    sym_ids: &[i64],
+    code_to_graph: &HashMap<i64, i64>,
+    seen: &mut HashSet<(i64, i64)>,
+    row_buf: &mut Vec<(i64, i64)>,
+    stats: &mut LinkerStats,
+    writer: &mut BufWriter<std::fs::File>,
+) -> Result<()> {
+    for sid in sym_ids {
+        let Some(gid) = code_to_graph.get(sid) else {
+            continue;
+        };
+        if !seen.insert((node_id, *gid)) {
+            continue;
+        }
+        row_buf.push((node_id, *gid));
+        stats.mentions_added += 1;
+        if row_buf.len() >= VALUES_PER_STATEMENT {
+            flush_statement(row_buf, writer)?;
+        }
+    }
+    Ok(())
+}
+
+fn flush_statement(buf: &mut Vec<(i64, i64)>, w: &mut BufWriter<std::fs::File>) -> Result<()> {
+    if buf.is_empty() {
+        return Ok(());
+    }
+    write!(
+        w,
+        "INSERT INTO _hdb_graph_edges (from_node, to_node, edge_kind, weight) VALUES "
+    )?;
+    for (i, (from, to)) in buf.iter().enumerate() {
+        if i > 0 {
+            w.write_all(b", ")?;
+        }
+        write!(w, "({from}, {to}, 'MENTIONS', 1.0)")?;
+    }
+    w.write_all(b";\n")?;
+    buf.clear();
+    Ok(())
 }
 
 fn apply_from_tempfile(db: &EmbeddedDatabase, path: &std::path::Path) -> Result<()> {
@@ -348,5 +459,15 @@ mod tests {
         // around the would-be match positions.
         let h = "💰💰💰address💰💰💰";
         assert!(!contains_whole_word(h, "add"));
+    }
+
+    #[test]
+    fn high_ambiguity_filter_drops_tiny_and_common_lowercase_only() {
+        assert!(!should_link_symbol("id", 1));
+        assert!(!should_link_symbol("x", 1));
+        assert!(!should_link_symbol("new", 40));
+        assert!(should_link_symbol("new", 10));
+        assert!(should_link_symbol("Foo::new", 100));
+        assert!(should_link_symbol("MyType", 100));
     }
 }

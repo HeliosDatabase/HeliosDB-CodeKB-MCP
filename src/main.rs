@@ -37,17 +37,20 @@ mod kb;
 mod linker;
 mod mcp_trim;
 mod quality;
+#[cfg(feature = "wrappers-semantic")]
+mod semantic_index;
 mod tool_meta;
 mod wrappers;
 
 use config::Config;
-use ingest::{ingest as run_ingest, open_kb_for_ingest, IngestOptions};
+use ingest::{ingest as run_ingest, open_kb_for_ingest, IngestOptions, VectorCompression};
 use kb::{KbMode, KbSpec};
 use quality::{Phase, QualityProgress};
 
 #[derive(Parser)]
 #[command(
     name = "heliosdb-codekb-mcp",
+    version,
     about = "Local MCP server backed by an embedded HeliosDB-Nano CodeKB."
 )]
 struct Cli {
@@ -147,9 +150,9 @@ enum Commands {
         #[arg(long)]
         source: PathBuf,
 
-        /// KB-location mode: co-located | global | hybrid.
+        /// KB-location mode: co-located | global | hybrid (defaults to configured `default_mode`).
         #[arg(long, value_parser = ["co-located", "global", "hybrid"])]
-        mode: String,
+        mode: Option<String>,
 
         /// Required for `--mode hybrid`: the explicit KB directory
         /// shared across sources. Optional override for `--mode global`.
@@ -243,6 +246,9 @@ enum Commands {
         /// slightly longer per-batch responses.
         #[arg(long, default_value_t = 8)]
         llm_distill_batch_size: usize,
+        /// Persistent symbol vector compression mode when embeddings are enabled: auto | pq | none.
+        #[arg(long, default_value = "auto", value_parser = ["auto", "pq", "none"])]
+        vector_compression: String,
     },
 
     /// Walk the source tree, classify and upsert files, run the
@@ -295,14 +301,10 @@ enum Commands {
         /// distill cards intact.
         #[arg(long, default_value_t = false)]
         skip_linker: bool,
-        /// Reserved for the next HeliosDB-Nano code-index API. Accepted
-        /// for CLI compatibility, but currently falls back to the engine
-        /// default when building against published Nano.
+        /// Skip the engine's corpus-wide cross-file reference resolution pass.
         #[arg(long, default_value_t = false)]
         skip_cross_file_resolve: bool,
-        /// Reserved for the next HeliosDB-Nano code-index API. Accepted
-        /// for CLI compatibility, but currently falls back to the engine
-        /// default when building against published Nano.
+        /// Skip materialising `_hdb_code_symbol_refs` during `code_index`.
         #[arg(long, default_value_t = false)]
         skip_code_refs: bool,
         /// Skip the code-graph indexer entirely. Source rows are still
@@ -319,6 +321,15 @@ enum Commands {
         llm_distill_max_symbols: usize,
         #[arg(long, default_value_t = 8)]
         llm_distill_batch_size: usize,
+        /// Restrict ingest & code indexing to these repository-relative paths (repeatable or comma-separated).
+        #[arg(long, value_delimiter = ',')]
+        only_paths: Vec<String>,
+        /// Restrict ingest to modified, staged, and untracked paths reported by `git` under `--source`.
+        #[arg(long, default_value_t = false)]
+        git_changed: bool,
+        /// Persistent symbol vector compression mode when embeddings are enabled: auto | pq | none.
+        #[arg(long, default_value = "auto", value_parser = ["auto", "pq", "none"])]
+        vector_compression: String,
     },
 
     /// Show config and per-KB stats. No `--source` ⇒ global summary.
@@ -432,8 +443,13 @@ async fn main() -> Result<()> {
             llm_distill_concurrency,
             llm_distill_max_symbols,
             llm_distill_batch_size,
+            vector_compression,
         } => {
-            let mode = KbMode::parse(&mode)?;
+            let mode = match mode {
+                Some(m) => KbMode::parse(&m)?,
+                None => Config::load_or_default()?.default_mode,
+            };
+            let vector_compression = VectorCompression::parse(&vector_compression)?;
             init(&source, mode, kb.as_deref())?;
             if ingest {
                 let canonical_source = source.canonicalize().unwrap_or_else(|_| source.clone());
@@ -450,6 +466,8 @@ async fn main() -> Result<()> {
                     skip_cross_file_resolve,
                     skip_code_refs,
                     skip_code_graph,
+                    only_paths: None,
+                    vector_compression,
                     llm_distill: build_llm_distill_opts(
                         with_llm_distill,
                         &llm_distill_endpoint,
@@ -480,9 +498,22 @@ async fn main() -> Result<()> {
             llm_distill_concurrency,
             llm_distill_max_symbols,
             llm_distill_batch_size,
+            only_paths,
+            git_changed,
+            vector_compression,
         } => {
             let canonical_source = source.canonicalize()?;
             let kb_dir = lookup_kb_dir(&canonical_source)?;
+            let vector_compression = VectorCompression::parse(&vector_compression)?;
+            let resolved_only_paths = if only_paths.is_empty() && !git_changed {
+                None
+            } else {
+                let mut combined = only_paths;
+                if git_changed {
+                    combined.extend(collect_git_changed_paths(&canonical_source)?);
+                }
+                Some(combined)
+            };
             let opts = IngestOptions {
                 source_root: canonical_source,
                 kb_dir,
@@ -495,6 +526,8 @@ async fn main() -> Result<()> {
                 skip_cross_file_resolve,
                 skip_code_refs,
                 skip_code_graph,
+                only_paths: resolved_only_paths,
+                vector_compression,
                 llm_distill: build_llm_distill_opts(
                     with_llm_distill,
                     &llm_distill_endpoint,
@@ -675,17 +708,21 @@ async fn serve(
                 .unwrap_or_else(|_| addr.to_string());
             eprintln!("MCP HTTP server listening on http://{bound}");
             eprintln!("  POST /         JSON-RPC 2.0 (plugin gateway)");
+            eprintln!("  POST /mcp      JSON-RPC 2.0 (Streamable HTTP alias)");
             eprintln!("  GET  /ws       WebSocket upgrade (engine, pass-through)");
             eprintln!("  GET  /sse      server-sent events (engine, pass-through)");
-            eprintln!("  GET  /info     discovery + cache stats (engine, pass-through)");
+            eprintln!("  GET  /info     discovery + cache stats (engine + wrapper cache)");
             tracing::info!(
                 %bound,
                 profile = gateway_cfg.profile.as_str(),
                 "starting MCP HTTP server"
             );
             let shutdown = async {
-                let _ = tokio::signal::ctrl_c().await;
-                tracing::info!("MCP HTTP server received Ctrl-C, shutting down");
+                let sig = heliosdb_nano::wait_for_shutdown_signal().await;
+                tracing::info!(
+                    signal = sig,
+                    "MCP HTTP server received shutdown signal, shutting down"
+                );
             };
             let app = build_http_gateway_router(db, gateway_cfg);
             axum::serve(listener, app)
@@ -804,6 +841,16 @@ fn apply_gateway_rewrite(json: &str, method: &str, cfg: &GatewayCfg) -> String {
             let enriched = tool_meta::enrich_tools_list_wire(&listed);
             mcp_trim::trim_tools_list_wire(&enriched, cfg.profile, cfg.strip_desc)
         }
+        "helios/info" => {
+            let mut parsed: serde_json::Value = match serde_json::from_str(json) {
+                Ok(v) => v,
+                Err(_) => return json.to_string(),
+            };
+            if let Some(result) = parsed.get_mut("result").and_then(|r| r.as_object_mut()) {
+                result.insert("wrapper_cache".to_string(), wrappers::cache_stats_json());
+            }
+            serde_json::to_string(&parsed).unwrap_or_else(|_| json.to_string())
+        }
         "tools/call" if cfg.max_tool_result_bytes > 0 => {
             mcp_trim::trim_rpc_response_wire(json, cfg.max_tool_result_bytes)
         }
@@ -846,10 +893,11 @@ fn mega_tool_dispatch(
     let sub_args = args.get("args").cloned().unwrap_or(serde_json::json!({}));
     // 1. list_actions + plugin actions → dispatch_mega returns Some.
     if let Some(result) = wrappers::dispatch_mega(db, &action, &sub_args) {
-        return Some(match result {
+        let raw = match result {
             Ok(v) => plugin_success_response(id, v),
             Err(msg) => plugin_handler_error_response(id, msg),
-        });
+        };
+        return Some(apply_gateway_rewrite(&raw, "tools/call", cfg));
     }
     // 2. Engine action — resolve to its full tool name and route
     //    through handle_rpc_with_db with a rewritten tools/call.
@@ -861,7 +909,8 @@ fn mega_tool_dispatch(
             params: serde_json::json!({"name": engine_tool, "arguments": sub_args}),
         };
         let resp = heliosdb_nano::mcp::rpc::handle_rpc_with_db(db, inner_req);
-        return Some(serde_json::to_string(&resp).unwrap_or_default());
+        let raw = serde_json::to_string(&resp).unwrap_or_default();
+        return Some(apply_gateway_rewrite(&raw, "tools/call", cfg));
     }
     Some(plugin_handler_error_response(
         id,
@@ -869,6 +918,42 @@ fn mega_tool_dispatch(
             "unknown helios action `{action}` — call action=\"list_actions\" for the catalogue"
         ),
     ))
+}
+
+/// Shared synchronous RPC dispatch used by both the HTTP gateway (via
+/// `spawn_blocking`) and the stdio loop so rewrite/cap/plugin behavior
+/// stays identical across transports.
+fn dispatch_rpc_with_gateway(
+    db: &heliosdb_nano::EmbeddedDatabase,
+    req: heliosdb_nano::mcp::rpc::RpcRequest,
+    cfg: &GatewayCfg,
+) -> String {
+    if let Some(mega_resp) = mega_tool_dispatch(db, &req, cfg) {
+        return mega_resp;
+    }
+
+    let method = req.method.clone();
+    let id = req.id.clone().unwrap_or(serde_json::Value::Null);
+
+    if method == "tools/call" && cfg.inject_plugin_tools {
+        if let Some(name) = tools_call_name(&req.params) {
+            let sub_args = req
+                .params
+                .get("arguments")
+                .unwrap_or(&serde_json::Value::Null);
+            if let Some(result) = wrappers::dispatch(db, name, sub_args) {
+                let raw = match result {
+                    Ok(v) => plugin_success_response(id, v),
+                    Err(msg) => plugin_handler_error_response(id, msg),
+                };
+                return apply_gateway_rewrite(&raw, "tools/call", cfg);
+            }
+        }
+    }
+
+    let resp = heliosdb_nano::mcp::rpc::handle_rpc_with_db(db, req);
+    let json = serde_json::to_string(&resp).unwrap_or_default();
+    apply_gateway_rewrite(&json, &method, cfg)
 }
 
 /// Extract `params.name` from a `tools/call` request so the dispatch
@@ -906,16 +991,15 @@ fn plugin_handler_error_response(id: serde_json::Value, msg: String) -> String {
 }
 
 /// Build an axum `Router<()>` that mirrors the engine's `mcp_router`
-/// shape but interposes our gateway on `POST /`. The streaming
-/// transports (`/ws`, `/sse`) and discovery (`/info`) are mounted
-/// straight from the engine — buffering them would break the stream.
+/// shape while interposing our gateway on `POST /` and `POST /mcp`,
+/// and augmenting `GET /info` with wrapper cache telemetry.
 fn build_http_gateway_router(db: Arc<EmbeddedDatabase>, cfg: GatewayCfg) -> axum::Router {
     use axum::extract::{Extension, State};
     use axum::response::IntoResponse;
     use axum::routing::{get, post};
     use axum::Json;
     use heliosdb_nano::mcp::axum_routes::{handle_info, handle_sse, handle_ws_upgrade};
-    use heliosdb_nano::mcp::rpc::{handle_rpc_with_db, RpcRequest};
+    use heliosdb_nano::mcp::rpc::RpcRequest;
     use heliosdb_nano::mcp::McpState;
 
     async fn gateway_post(
@@ -923,47 +1007,21 @@ fn build_http_gateway_router(db: Arc<EmbeddedDatabase>, cfg: GatewayCfg) -> axum
         Extension(cfg): Extension<GatewayCfg>,
         Json(req): Json<RpcRequest>,
     ) -> impl IntoResponse {
-        let method = req.method.clone();
-        let id = req.id.clone().unwrap_or(serde_json::Value::Null);
-
-        // Mega-tool short-circuit.
-        if let Some(mega_resp) = mega_tool_dispatch(state.db.as_ref(), &req, &cfg) {
-            return (
-                axum::http::StatusCode::OK,
-                [(axum::http::header::CONTENT_TYPE, "application/json")],
-                mega_resp,
-            )
-                .into_response();
+        // JSON-RPC 2.0 notifications carry no `id` and expect no RPC body.
+        if req.id.is_none() {
+            return axum::http::StatusCode::ACCEPTED.into_response();
         }
 
-        let out = if method == "tools/call" && cfg.inject_plugin_tools {
-            if let Some(name) = tools_call_name(&req.params) {
-                if let Some(result) = wrappers::dispatch(
-                    state.db.as_ref(),
-                    name,
-                    req.params
-                        .get("arguments")
-                        .unwrap_or(&serde_json::Value::Null),
-                ) {
-                    match result {
-                        Ok(v) => plugin_success_response(id, v),
-                        Err(msg) => plugin_handler_error_response(id, msg),
-                    }
-                } else {
-                    let resp = handle_rpc_with_db(state.db.as_ref(), req);
-                    let json = serde_json::to_string(&resp).unwrap_or_default();
-                    apply_gateway_rewrite(&json, &method, &cfg)
-                }
-            } else {
-                let resp = handle_rpc_with_db(state.db.as_ref(), req);
-                let json = serde_json::to_string(&resp).unwrap_or_default();
-                apply_gateway_rewrite(&json, &method, &cfg)
-            }
-        } else {
-            let resp = handle_rpc_with_db(state.db.as_ref(), req);
-            let json = serde_json::to_string(&resp).unwrap_or_default();
-            apply_gateway_rewrite(&json, &method, &cfg)
-        };
+        let db = Arc::clone(&state.db);
+        let out =
+            tokio::task::spawn_blocking(move || dispatch_rpc_with_gateway(db.as_ref(), req, &cfg))
+                .await
+                .unwrap_or_else(|e| {
+                    plugin_handler_error_response(
+                        serde_json::Value::Null,
+                        format!("MCP worker panicked: {e}"),
+                    )
+                });
 
         (
             axum::http::StatusCode::OK,
@@ -973,12 +1031,35 @@ fn build_http_gateway_router(db: Arc<EmbeddedDatabase>, cfg: GatewayCfg) -> axum
             .into_response()
     }
 
+    async fn gateway_info(
+        State(state): State<McpState>,
+        headers: axum::http::HeaderMap,
+    ) -> impl IntoResponse {
+        let resp = handle_info(State(state), headers).await;
+        if resp.status() != axum::http::StatusCode::OK {
+            return resp;
+        }
+        let (mut parts, body) = resp.into_parts();
+        let Ok(bytes) = axum::body::to_bytes(body, 2 * 1024 * 1024).await else {
+            return axum::http::Response::from_parts(parts, axum::body::Body::empty());
+        };
+        if let Ok(mut info) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+            if let Some(obj) = info.as_object_mut() {
+                obj.insert("wrapper_cache".to_string(), wrappers::cache_stats_json());
+            }
+            parts.headers.remove(axum::http::header::CONTENT_LENGTH);
+            return (parts.status, parts.headers, axum::Json(info)).into_response();
+        }
+        axum::http::Response::from_parts(parts, axum::body::Body::from(bytes))
+    }
+
     let state = McpState::new(db);
     axum::Router::new()
         .route("/", post(gateway_post))
+        .route("/mcp", post(gateway_post))
         .route("/ws", get(handle_ws_upgrade))
         .route("/sse", get(handle_sse))
-        .route("/info", get(handle_info))
+        .route("/info", get(gateway_info))
         .layer(Extension(cfg))
         .with_state(state)
 }
@@ -1069,7 +1150,7 @@ async fn stdio_loop_with_gateway(
     db: Arc<heliosdb_nano::EmbeddedDatabase>,
     cfg: &GatewayCfg,
 ) -> Result<()> {
-    use heliosdb_nano::mcp::rpc::{handle_rpc_with_db, RpcRequest, RpcResponse};
+    use heliosdb_nano::mcp::rpc::RpcRequest;
     use std::io::{BufRead, BufReader, Write};
 
     let stdin = std::io::stdin();
@@ -1105,22 +1186,16 @@ async fn stdio_loop_with_gateway(
             }
         };
 
-        // Initialization notifications are fire-and-forget in MCP. Some
-        // clients use the current namespaced method while older clients used
-        // `initialized`.
-        if req.id.is_none()
-            && (req.method == "initialized" || req.method == "notifications/initialized")
-        {
+        // JSON-RPC 2.0 notifications omit `id` and expect no reply.
+        if req.id.is_none() {
             continue;
         }
 
-        let method = req.method.clone();
-        let id = req.id.clone().unwrap_or(serde_json::Value::Null);
-
         // Engine-loop compatibility: when plugin tools are not injected,
         // stream progress tokens the way `McpServer::run` does.
-        if !cfg.inject_plugin_tools && method == "tools/call" {
+        if !cfg.inject_plugin_tools && req.method == "tools/call" {
             if let Some(token) = progress_token(&req.params) {
+                let id = req.id.clone().unwrap_or(serde_json::Value::Null);
                 let name = tools_call_name(&req.params).map(str::to_string);
                 let args = req
                     .params
@@ -1132,55 +1207,8 @@ async fn stdio_loop_with_gateway(
             }
         }
 
-        // 1. Mega-tool short-circuit (--mega-tool only).
-        if let Some(mega_resp) = mega_tool_dispatch(db.as_ref(), &req, cfg) {
-            writeln!(stdout, "{mega_resp}")
-                .and_then(|()| stdout.flush())
-                .map_err(|e| anyhow::anyhow!("stdout write failed: {e}"))?;
-            continue;
-        }
-
-        // 2. Plugin-wrapper short-circuit: if this is a tools/call
-        //    for a wrapper name, dispatch in-process and skip the
-        //    engine. Otherwise fall through to the engine. Skipped
-        //    when `inject_plugin_tools` is false so unlisted plugin
-        //    names still reach the engine.
-        let out_line = if method == "tools/call" && cfg.inject_plugin_tools {
-            if let Some(name) = tools_call_name(&req.params) {
-                if let Some(result) = wrappers::dispatch(
-                    db.as_ref(),
-                    name,
-                    req.params
-                        .get("arguments")
-                        .unwrap_or(&serde_json::Value::Null),
-                ) {
-                    match result {
-                        Ok(v) => plugin_success_response(id, v),
-                        Err(msg) => plugin_handler_error_response(id, msg),
-                    }
-                } else {
-                    let resp: RpcResponse = handle_rpc_with_db(db.as_ref(), req);
-                    let json = serde_json::to_string(&resp).unwrap_or_default();
-                    apply_gateway_rewrite(&json, &method, cfg)
-                }
-            } else {
-                let resp: RpcResponse = handle_rpc_with_db(db.as_ref(), req);
-                let json = serde_json::to_string(&resp).unwrap_or_default();
-                apply_gateway_rewrite(&json, &method, cfg)
-            }
-        } else {
-            let resp: RpcResponse = handle_rpc_with_db(db.as_ref(), req);
-            let json = match serde_json::to_string(&resp) {
-                Ok(j) => j,
-                Err(e) => {
-                    tracing::error!(error = %e, "response serialize failed");
-                    continue;
-                }
-            };
-            apply_gateway_rewrite(&json, &method, cfg)
-        };
-
-        writeln!(stdout, "{}", out_line)
+        let out_line = dispatch_rpc_with_gateway(db.as_ref(), req, cfg);
+        writeln!(stdout, "{out_line}")
             .and_then(|()| stdout.flush())
             .map_err(|e| anyhow::anyhow!("stdout write failed: {e}"))?;
     }
@@ -1274,6 +1302,7 @@ fn doctor(source: Option<&std::path::Path>, mcp_url: Option<&str>) -> Result<()>
                 }
                 print_resume_state(&spec.kb_dir);
                 print_quality_phase(&spec.kb_dir);
+                print_kb_live_stats(&spec.kb_dir);
             }
             None => println!("kb     : no KB configured for {}", canonical.display()),
         }
@@ -1323,6 +1352,13 @@ fn print_mcp_http_info(url: &str) {
         let hits = cache.get("hits").and_then(|v| v.as_u64()).unwrap_or(0);
         let misses = cache.get("misses").and_then(|v| v.as_u64()).unwrap_or(0);
         println!("         cache={size}/{cap} hits={hits} misses={misses}");
+    }
+    if let Some(wc) = info.get("wrapper_cache") {
+        let size = wc.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
+        let cap = wc.get("capacity").and_then(|v| v.as_u64()).unwrap_or(0);
+        let hits = wc.get("hits").and_then(|v| v.as_u64()).unwrap_or(0);
+        let misses = wc.get("misses").and_then(|v| v.as_u64()).unwrap_or(0);
+        println!("         wrapper_cache={size}/{cap} hits={hits} misses={misses}");
     }
 }
 
@@ -1395,6 +1431,7 @@ fn status(source: Option<&std::path::Path>, mcp_url: Option<&str>) -> Result<()>
                 }
                 print_resume_state(&spec.kb_dir);
                 print_quality_phase(&spec.kb_dir);
+                print_kb_live_stats(&spec.kb_dir);
                 if let Some(url) = mcp_url {
                     print_mcp_cache_stats(url);
                 }
@@ -1417,6 +1454,69 @@ fn status(source: Option<&std::path::Path>, mcp_url: Option<&str>) -> Result<()>
         }
     }
     Ok(())
+}
+
+/// Best-effort read-only open using Nano 5.0's lock-free `open_read_only`
+/// so `status` and `doctor` report live counts even while `serve --http`
+/// owns the RocksDB writer lock.
+fn print_kb_live_stats(kb_dir: &std::path::Path) {
+    if !kb_dir.exists() {
+        return;
+    }
+    let db = match EmbeddedDatabase::open_read_only(kb_dir) {
+        Ok(d) => d,
+        Err(e) => {
+            println!("kb stats  : (read-only open skipped: {e})");
+            return;
+        }
+    };
+    let count_if_exists = |tbl: &str| -> Option<i64> {
+        let exists = db
+            .query_params(
+                "SELECT 1 FROM information_schema.tables WHERE table_name = $1",
+                &[heliosdb_nano::Value::String(tbl.to_string())],
+            )
+            .ok()
+            .is_some_and(|rows| !rows.is_empty());
+        if !exists {
+            return None;
+        }
+        let rows = db.query(&format!("SELECT COUNT(*) FROM {tbl}"), &[]).ok()?;
+        match rows.first()?.values.first()? {
+            heliosdb_nano::Value::Int8(n) => Some(*n),
+            heliosdb_nano::Value::Int4(n) => Some(*n as i64),
+            heliosdb_nano::Value::Int2(n) => Some(*n as i64),
+            _ => None,
+        }
+    };
+    let src = count_if_exists("src").unwrap_or(0);
+    let docs = count_if_exists("docs").unwrap_or(0);
+    let docs_md = count_if_exists("docs_md").unwrap_or(0);
+    let code_files = count_if_exists("_hdb_code_files").unwrap_or(0);
+    let symbols = count_if_exists("_hdb_code_symbols").unwrap_or(0);
+    let sym_cards = count_if_exists("_hdb_plugin_symbol_cards").unwrap_or(0);
+    let repomap_cards = count_if_exists("_hdb_plugin_repomap_cards").unwrap_or(0);
+    let graph_nodes = count_if_exists("_hdb_graph_nodes").unwrap_or(0);
+
+    println!(
+        "kb tables : src={src} docs={docs} docs_md={docs_md} code_files={code_files} symbols={symbols}"
+    );
+    println!(
+        "kb distill: symbol_cards={sym_cards} repomap_cards={repomap_cards} graph_nodes={graph_nodes}"
+    );
+    #[cfg(feature = "wrappers-semantic")]
+    {
+        match semantic_index::open_symbol_vector_index(&db) {
+            Ok(Some(idx)) => println!(
+                "vec index : {} vectors (pq={}, ram_bytes={})",
+                idx.len(),
+                idx.pq_active(),
+                idx.ram_vector_bytes()
+            ),
+            Ok(None) => println!("vec index : none"),
+            Err(e) => println!("vec index : (unavailable: {e})"),
+        }
+    }
 }
 
 /// Best-effort fetch + render of `cache` from the running MCP
@@ -1470,6 +1570,17 @@ fn print_mcp_cache_stats(url: &str) {
         "mcp cache : {size} / {cap} entries, {:.1}% hit rate ({hits} hit / {misses} miss), gen {gen_n}",
         hit_rate * 100.0,
     );
+    if let Some(wc) = info.get("wrapper_cache").filter(|v| v.is_object()) {
+        let wsize = wc.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
+        let wcap = wc.get("capacity").and_then(|v| v.as_u64()).unwrap_or(0);
+        let whits = wc.get("hits").and_then(|v| v.as_u64()).unwrap_or(0);
+        let wmisses = wc.get("misses").and_then(|v| v.as_u64()).unwrap_or(0);
+        let whr = wc.get("hit_rate").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        println!(
+            "wrap cache: {wsize} / {wcap} entries, {:.1}% hit rate ({whits} hit / {wmisses} miss)",
+            whr * 100.0,
+        );
+    }
 }
 
 /// Pretty-print the ingest resume state (`.ingest-state.json`).
@@ -1637,11 +1748,12 @@ fn run_and_print_ingest(opts: &IngestOptions) -> Result<()> {
     }
     if let Some(c) = summary.code {
         eprintln!(
-            "  code_index    : files_seen={} parsed={} unchanged={} skipped={} symbols={} refs={}",
+            "  code_index    : files_seen={} parsed={} unchanged={} skipped={} removed={} symbols={} refs={}",
             c.files_seen,
             c.files_parsed,
             c.files_unchanged,
             c.files_skipped,
+            c.files_removed,
             c.symbols_written,
             c.refs_written
         );
@@ -1650,6 +1762,13 @@ fn run_and_print_ingest(opts: &IngestOptions) -> Result<()> {
         eprintln!(
             "  code_index ms : parse={} write={} workers={} chunks={}",
             c.parse_elapsed_ms, c.write_elapsed_ms, c.parse_workers, c.chunks_processed
+        );
+    }
+    #[cfg(feature = "wrappers-semantic")]
+    if let Some(si) = summary.semantic_index {
+        eprintln!(
+            "  vec_index     : vectors={} dim={} pq={} ram_bytes={}",
+            si.vectors, si.dimension, si.pq_active, si.ram_vector_bytes
         );
     }
     if let Some(d) = summary.docs {
@@ -1670,6 +1789,19 @@ fn run_and_print_ingest(opts: &IngestOptions) -> Result<()> {
             l.nodes_scanned, l.mentions_added, l.candidates_seen
         );
     }
+    if let Some(d) = summary.distill {
+        eprintln!(
+            "  distill       : symbols_written={} unchanged={} files={} pagerank_iters={} converged={}",
+            d.symbols_written,
+            d.symbols_unchanged,
+            d.files_written,
+            d.pagerank_iters,
+            d.pagerank_converged
+        );
+    }
+    if summary.files_pruned > 0 {
+        eprintln!("  pruned        : {} removed files", summary.files_pruned);
+    }
 
     // Release the embedded DB before either finalising progress or
     // forking a child — the engine doesn't yet support concurrent
@@ -1682,10 +1814,78 @@ fn run_and_print_ingest(opts: &IngestOptions) -> Result<()> {
         quality::finalize(&progress_path)
             .with_context(|| format!("finalise {}", progress_path.display()))?;
     } else if opts.background_quality {
-        spawn_quality_child(&opts.source_root, &spec.kb_dir, opts.durable_writes)?;
+        spawn_quality_child(opts, &spec.kb_dir)?;
     }
 
     Ok(())
+}
+
+/// Collect modified, staged, and untracked paths relative to `source_root`
+/// using `git status --porcelain -z -uall`. Includes both old and new paths
+/// for renames/copies so deletions and moves are reflected in the KB.
+fn collect_git_changed_paths(source_root: &std::path::Path) -> Result<Vec<String>> {
+    let toplevel_out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(source_root)
+        .args(["rev-parse", "--show-toplevel"])
+        .output()
+        .with_context(|| format!("invoke git rev-parse in {}", source_root.display()))?;
+    if !toplevel_out.status.success() {
+        bail!(
+            "`--git-changed` requires a git repository at `{}`: {}",
+            source_root.display(),
+            String::from_utf8_lossy(&toplevel_out.stderr).trim()
+        );
+    }
+    let toplevel_str = String::from_utf8_lossy(&toplevel_out.stdout)
+        .trim()
+        .to_string();
+    let toplevel = std::path::PathBuf::from(&toplevel_str)
+        .canonicalize()
+        .unwrap_or_else(|_| std::path::PathBuf::from(toplevel_str));
+
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(source_root)
+        .args(["status", "--porcelain", "-z", "-uall"])
+        .output()
+        .with_context(|| format!("invoke git status in {}", source_root.display()))?;
+    if !out.status.success() {
+        bail!(
+            "`git status --porcelain` failed in `{}`: {}",
+            source_root.display(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+
+    let mut entries = out.stdout.split(|&b| b == 0).peekable();
+    let mut paths = Vec::new();
+    while let Some(raw) = entries.next() {
+        if raw.len() < 4 {
+            continue;
+        }
+        let x = raw[0];
+        let y = raw[1];
+        let p = String::from_utf8_lossy(&raw[3..]).into_owned();
+        if !p.is_empty() {
+            let abs = toplevel.join(&p);
+            if let Ok(rel) = abs.strip_prefix(source_root) {
+                paths.push(rel.to_string_lossy().replace('\\', "/"));
+            }
+        }
+        if matches!(x, b'R' | b'C') || matches!(y, b'R' | b'C') {
+            if let Some(orig) = entries.next() {
+                let old = String::from_utf8_lossy(orig).into_owned();
+                if !old.is_empty() {
+                    let abs = toplevel.join(&old);
+                    if let Ok(rel) = abs.strip_prefix(source_root) {
+                        paths.push(rel.to_string_lossy().replace('\\', "/"));
+                    }
+                }
+            }
+        }
+    }
+    Ok(paths)
 }
 
 /// Fork a detached `heliosdb-codekb-mcp ingest --with-embeddings
@@ -1693,11 +1893,8 @@ fn run_and_print_ingest(opts: &IngestOptions) -> Result<()> {
 /// to `<kb_dir>/quality-progress.json` and stderr to
 /// `<kb_dir>/quality.log`; `setsid(2)` puts it in its own session
 /// so the user closing the launching TTY doesn't SIGHUP it.
-fn spawn_quality_child(
-    source_root: &std::path::Path,
-    kb_dir: &std::path::Path,
-    durable_writes: bool,
-) -> Result<()> {
+fn spawn_quality_child(opts: &IngestOptions, kb_dir: &std::path::Path) -> Result<()> {
+    let source_root = &opts.source_root;
     let progress_path = quality::progress_path(kb_dir);
     let log_path = quality::log_path(kb_dir);
 
@@ -1712,9 +1909,17 @@ fn spawn_quality_child(
         .arg("--source")
         .arg(source_root)
         .arg("--with-embeddings")
-        .arg("--force");
-    if durable_writes {
+        .arg("--force")
+        .arg("--vector-compression")
+        .arg(opts.vector_compression.as_str());
+    if opts.durable_writes {
         cmd.arg("--durable-writes");
+    }
+    if opts.skip_cross_file_resolve {
+        cmd.arg("--skip-cross-file-resolve");
+    }
+    if opts.skip_code_refs {
+        cmd.arg("--skip-code-refs");
     }
     cmd.stdin(std::process::Stdio::null())
         .stdout(log_file)

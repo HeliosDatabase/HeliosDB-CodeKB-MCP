@@ -21,21 +21,21 @@
 //! `--features docling` work routes scanned PDFs / images / audio
 //! through `db.graph_rag_ingest_pdf` etc.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use anyhow::{Context, Result};
 use globset::{Glob, GlobSet, GlobSetBuilder};
 use heliosdb_nano::code_graph::{CodeIndexOptions, CodeIndexStats};
-use heliosdb_nano::config::{Config as EngineConfig, WalSyncModeConfig};
+use heliosdb_nano::config::{CompressionType, Config as EngineConfig, WalSyncModeConfig};
 use heliosdb_nano::graph_rag::{
     ChunkStrategy, IngestDocsOptions, IngestStats as DocStats, LinkerStats,
 };
 use heliosdb_nano::{EmbeddedDatabase, Value};
 use ignore::WalkBuilder;
 
-// Engine dep always has `code-embed` enabled (see Cargo.toml), so the
-// in-process FastEmbedder is unconditionally available here.
+#[cfg(feature = "code-embed")]
 use heliosdb_nano::code_graph::embed::FastEmbedder;
 
 /// Construct an in-process FastEmbedder and drive the engine's
@@ -43,30 +43,67 @@ use heliosdb_nano::code_graph::embed::FastEmbedder;
 /// HttpEmbedder-only construction path inside `db.code_index(opts)`.
 /// Lazily initialises the model on first call (~30 MB cache to
 /// `$XDG_CACHE_HOME/.fastembed_cache` once).
+#[cfg(feature = "code-embed")]
 fn run_code_index_with_inproc_embedder(
     db: &EmbeddedDatabase,
     opts: CodeIndexOptions,
 ) -> heliosdb_nano::Result<CodeIndexStats> {
+    // Nano 5.0 stages transactional ALTER TABLEs in DdlJournal, so
+    // `ensure_body_vec_column` inside `code_index_with_embedder`'s chunk
+    // transaction isn't immediately visible to `catalog.get_table_schema`.
+    // Bootstrap `_hdb_code_*` and add `body_vec VECTOR(384)` in autocommit
+    // mode beforehand so the schema already has 13 columns.
+    let mut bootstrap_opts = CodeIndexOptions::for_table(&opts.source_table);
+    bootstrap_opts.only_paths = Some(Vec::new());
+    let _ = heliosdb_nano::code_graph::storage::code_index_with_embedder(
+        db,
+        bootstrap_opts,
+        Box::new(heliosdb_nano::code_graph::embed::NoopEmbedder),
+    );
+    heliosdb_nano::sql::dict::reserved::engine_ddl(|| {
+        db.execute("ALTER TABLE _hdb_code_symbols ADD COLUMN IF NOT EXISTS body_vec VECTOR(384)")
+    })?;
+
     let embedder = FastEmbedder::try_default()?;
-    heliosdb_nano::code_graph::storage::code_index_with_embedder(db, opts, Box::new(embedder))
+    let stats =
+        heliosdb_nano::code_graph::storage::code_index_with_embedder(db, opts, Box::new(embedder))?;
+    // Unlike `db.code_index(opts)`, `code_index_with_embedder` does not
+    // auto-project new/removed symbols into `_hdb_graph_*`. Keep them in sync.
+    if let Err(e) = db.graph_rag_project_symbols() {
+        tracing::warn!("code_index_with_embedder: graph_rag_project_symbols failed: {e}");
+    }
+    Ok(stats)
+}
+
+#[cfg(not(feature = "code-embed"))]
+fn run_code_index_with_inproc_embedder(
+    _db: &EmbeddedDatabase,
+    _opts: CodeIndexOptions,
+) -> heliosdb_nano::Result<CodeIndexStats> {
+    Err(heliosdb_nano::Error::storage(
+        "--with-embeddings requires building heliosdb-codekb-mcp with the `code-embed` feature",
+    ))
 }
 
 /// Open an `EmbeddedDatabase` configured for the bulk-ingest workload.
 ///
-/// Defaults to **Async WAL fsync** (`WalSyncModeConfig::Async`) — for
-/// a code-graph index that's regenerable from source, durability is
-/// not a property we need to pay for. The engine documents Async as
-/// "10–100× throughput" vs the default Sync mode (`src/storage/wal.rs`
-/// header comment). Pass `durable = true` to opt back into Sync.
+/// Defaults to **Async WAL fsync** (`WalSyncModeConfig::Async`), LZ4
+/// RocksDB compression, and a 128 MiB memtable write buffer — for a
+/// code-graph index that's regenerable from source, durability is not a
+/// property we need to pay for. Pass `durable = true` to opt back into Sync.
+/// Time-travel remains enabled so `helios_git_summary` / `ast_diff` work.
 pub fn open_kb_for_ingest(kb_dir: &Path, durable: bool) -> Result<EmbeddedDatabase> {
     let mut cfg = EngineConfig::default();
     cfg.storage.path = Some(kb_dir.to_path_buf());
     cfg.storage.memory_only = false;
-    cfg.storage.wal_sync_mode = if durable {
-        WalSyncModeConfig::Sync
+    cfg.storage.time_travel_enabled = true;
+    if durable {
+        cfg.storage.wal_sync_mode = WalSyncModeConfig::Sync;
     } else {
-        WalSyncModeConfig::Async
-    };
+        cfg.storage.wal_sync_mode = WalSyncModeConfig::Async;
+        cfg.storage.compression = CompressionType::Lz4;
+        cfg.storage.rocksdb_write_buffer_size = Some(128 * 1024 * 1024);
+    }
     EmbeddedDatabase::with_config(cfg)
         .with_context(|| format!("failed to open EmbeddedDatabase at {}", kb_dir.display()))
 }
@@ -119,6 +156,40 @@ const SKIP_DIRS: &[&str] = &[
     ".tox",
 ];
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum VectorCompression {
+    /// Enable PQ when at least 1,024 symbol vectors exist; exact HNSW below that.
+    #[default]
+    Auto,
+    /// Train Product Quantization codebooks (~16x smaller resident vectors)
+    /// whenever at least 256 vectors exist.
+    Pq,
+    /// Store uncompressed f32 vectors in the persistent HNSW index.
+    None,
+}
+
+impl VectorCompression {
+    pub fn parse(s: &str) -> Result<Self> {
+        match s.to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "pq" => Ok(Self::Pq),
+            "none" => Ok(Self::None),
+            other => {
+                anyhow::bail!("unknown --vector-compression `{other}`; expected auto, pq, or none")
+            }
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Pq => "pq",
+            Self::None => "none",
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct IngestOptions {
     pub source_root: PathBuf,
@@ -162,17 +233,17 @@ pub struct IngestOptions {
     /// temporary disk usage. Code graph, doc graph, and distill cards
     /// are still built.
     pub skip_linker: bool,
-    /// Reserved for the next HeliosDB-Nano code-index API. Accepted for
-    /// CLI compatibility, but currently prints a warning and falls back
-    /// to the engine default when building against published Nano.
+    /// Skip the engine's corpus-wide cross-file reference resolution pass.
     pub skip_cross_file_resolve: bool,
-    /// Reserved for the next HeliosDB-Nano code-index API. Accepted for
-    /// CLI compatibility, but currently prints a warning and falls back
-    /// to the engine default when building against published Nano.
+    /// Skip materialising `_hdb_code_symbol_refs` during `code_index`.
     pub skip_code_refs: bool,
     /// Skip the engine code-graph indexer entirely. Source rows are
     /// still stored in `src`, and docs/Markdown GraphRAG still runs.
     pub skip_code_graph: bool,
+    /// Optional targeted relative paths for incremental ingest (`None` = full walk).
+    pub only_paths: Option<Vec<String>>,
+    /// Compression mode for the persistent symbol HNSW index (`auto|pq|none`).
+    pub vector_compression: VectorCompression,
     /// Phase 2 — opt-in LLM distillation pass. `Some(opts)` triggers
     /// `crate::distill::build_llm_summaries` after the heuristic
     /// distill phase. `None` runs heuristic-only Phase 1 distill.
@@ -186,6 +257,7 @@ pub struct IngestSummary {
     pub doc_upserts: u64,
     pub md_doc_upserts: u64,
     pub binary_upserts: u64,
+    pub files_pruned: u64,
     pub skipped: u64,
     pub read_errors: u64,
     /// First MAX_ERROR_SAMPLES failure paths + reasons.  Empty when
@@ -193,6 +265,8 @@ pub struct IngestSummary {
     pub read_error_samples: Vec<String>,
     pub elapsed_ms: u128,
     pub code: Option<CodeIndexStats>,
+    #[cfg(feature = "wrappers-semantic")]
+    pub semantic_index: Option<crate::semantic_index::SemanticIndexStats>,
     pub docs: Option<DocStats>,
     /// Stats from the second `graph_rag_ingest_docs` pass over
     /// `docs_md` with `ChunkStrategy::Headings`.
@@ -287,6 +361,12 @@ pub fn ingest(db: &EmbeddedDatabase, opts: IngestOptions) -> Result<IngestSummar
     let started = Instant::now();
     let mut summary = IngestSummary::default();
 
+    if opts.with_embeddings && !cfg!(feature = "code-embed") {
+        anyhow::bail!(
+            "--with-embeddings requires building heliosdb-codekb-mcp with the `code-embed` feature"
+        );
+    }
+
     ensure_tables(db)?;
 
     // Resume-on-interrupt checkpoint — if a previous run left a
@@ -306,118 +386,123 @@ pub fn ingest(db: &EmbeddedDatabase, opts: IngestOptions) -> Result<IngestSummar
     }
 
     // Background-quality child path: parent already populated `src`
-    // and `docs`. Skipping the re-walk in the child is now a *perf
-    // optimisation* — avoids redundant filesystem walk + per-file
-    // upserts that the parent already committed. (Originally a
-    // correctness workaround for engine FR
-    // `cross_process_on_conflict`; the engine fix landed in branch
-    // `feat/cross-process-conflict-and-cache-stats` commit `6ec74d3`,
-    // so removing the gate would also be safe — keeping it for the
-    // perf win on large repos.)
+    // and `docs`. Skipping the re-walk in the child avoids redundant
+    // filesystem traversal + per-file upserts that the parent already
+    // committed.
     let is_quality_child = std::env::var(crate::quality::PROGRESS_ENV).is_ok();
+    let mut src_pruned: u64 = 0;
+    let mut code_only_paths: Option<Vec<String>> = None;
 
     if !is_quality_child {
-        // Skip the walk if a prior run already finished it (resume
-        // from CodeIndex or later).  We trust the existing `src` /
-        // `docs` row counts; a fresh walk would replay them
-        // idempotently anyway, but skipping saves the wall time.
-        let skip_walk = matches!(
-            resume_from,
-            Some(crate::checkpoint::Phase::CodeIndex) | Some(crate::checkpoint::Phase::GraphRag)
-        );
-
-        if skip_walk {
-            // Probe row counts so the rest of the function still
-            // gates on "is there work to do?".
-            if let Ok(rows) = db.query("SELECT count(*) FROM src", &[]) {
-                if let Some(n) = rows.first().and_then(|r| r.values.first()) {
-                    summary.code_upserts = match n {
-                        Value::Int4(v) => *v as u64,
-                        Value::Int8(v) => *v as u64,
-                        _ => 0,
-                    };
+        if let Some(ref raw_only) = opts.only_paths {
+            let normalized = normalize_only_paths(&opts.source_root, raw_only);
+            let txn = TxnGuard::begin(db)?;
+            let only_res = upsert_only_paths(db, &opts, &normalized, &mut summary);
+            match only_res {
+                Ok(res) => {
+                    txn.commit()?;
+                    src_pruned = res.src_pruned;
+                    if !res.src_paths.is_empty() {
+                        code_only_paths = Some(res.src_paths);
+                    }
+                    if !res.stale_doc_paths.is_empty() {
+                        let _ = prune_doc_graph_nodes(db, &res.stale_doc_paths);
+                    }
                 }
-            }
-            if let Ok(rows) = db.query("SELECT count(*) FROM docs", &[]) {
-                if let Some(n) = rows.first().and_then(|r| r.values.first()) {
-                    let n = match n {
-                        Value::Int4(v) => *v as u64,
-                        Value::Int8(v) => *v as u64,
-                        _ => 0,
-                    };
-                    summary.doc_upserts = n;
-                }
-            }
-            if let Ok(rows) = db.query("SELECT count(*) FROM docs_md", &[]) {
-                if let Some(n) = rows.first().and_then(|r| r.values.first()) {
-                    summary.md_doc_upserts = match n {
-                        Value::Int4(v) => *v as u64,
-                        Value::Int8(v) => *v as u64,
-                        _ => 0,
-                    };
+                Err(e) => {
+                    let _ = txn.rollback();
+                    return Err(e);
                 }
             }
             eprintln!(
-                "ingest phase: walk skipped (resume) — trusting existing src/docs rows ({} src, {} docs, {} docs_md)",
-                summary.code_upserts, summary.doc_upserts, summary.md_doc_upserts,
+                "ingest phase: incremental walk done in {:.1} s ({} files inspected, {} pruned)",
+                started.elapsed().as_secs_f64(),
+                normalized.len(),
+                summary.files_pruned,
             );
         } else {
-            // Mark walk in-flight before touching disk so a kill
-            // during the walk leaves a checkpoint to resume from.
-            crate::checkpoint::begin(
-                &opts.kb_dir,
-                &source_root_str,
-                crate::checkpoint::Phase::Walk,
-            )?;
-            // Bulk-upsert path: one transaction around the whole
-            // walk so the engine pays durability overhead once
-            // instead of per-row. RAII guard rolls back on any
-            // error during the loop.
-            let txn = TxnGuard::begin(db)?;
-            let walk_result = walk_and_upsert(db, &opts, &mut summary);
-            match walk_result {
-                Ok(()) => txn.commit()?,
-                Err(e) => {
-                    // ROLLBACK is best-effort — surface the original walk error.
-                    let _ = txn.rollback();
-                    return Err(e);
+            // Skip the walk if a prior run already finished it (resume
+            // from CodeIndex or later). We trust the existing `src` /
+            // `docs` row counts; a fresh walk would replay them
+            // idempotently anyway, but skipping saves the wall time.
+            let skip_walk = matches!(
+                resume_from,
+                Some(crate::checkpoint::Phase::CodeIndex)
+                    | Some(crate::checkpoint::Phase::GraphRag)
+                    | Some(crate::checkpoint::Phase::Distill)
+            );
+
+            if skip_walk {
+                summary.code_upserts = table_row_count(db, SOURCE_TABLE);
+                summary.doc_upserts = table_row_count(db, DOCS_TABLE);
+                summary.md_doc_upserts = table_row_count(db, DOCS_MD_TABLE);
+                eprintln!(
+                    "ingest phase: walk skipped (resume) — trusting existing src/docs rows ({} src, {} docs, {} docs_md)",
+                    summary.code_upserts, summary.doc_upserts, summary.md_doc_upserts,
+                );
+            } else {
+                // Mark walk in-flight before touching disk so a kill
+                // during the walk leaves a checkpoint to resume from.
+                crate::checkpoint::begin(
+                    &opts.kb_dir,
+                    &source_root_str,
+                    crate::checkpoint::Phase::Walk,
+                )?;
+                let txn = TxnGuard::begin(db)?;
+                let walk_result = walk_and_upsert(db, &opts, &mut summary);
+                match walk_result {
+                    Ok(seen) => {
+                        let prune_res = prune_after_full_walk(db, &seen, &mut summary);
+                        match prune_res {
+                            Ok(pruned) => {
+                                txn.commit()?;
+                                src_pruned = pruned.src_pruned;
+                                if !pruned.stale_doc_paths.is_empty() {
+                                    let _ = prune_doc_graph_nodes(db, &pruned.stale_doc_paths);
+                                }
+                            }
+                            Err(e) => {
+                                let _ = txn.rollback();
+                                return Err(e);
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        let _ = txn.rollback();
+                        return Err(e);
+                    }
                 }
             }
         }
     } else {
         // Quality child: probe row counts so the rest of the
         // function still gates on "there is something to index".
-        if let Ok(rows) = db.query("SELECT count(*) FROM src", &[]) {
-            if let Some(n) = rows.first().and_then(|r| r.values.first()) {
-                summary.code_upserts = match n {
-                    Value::Int4(v) => *v as u64,
-                    Value::Int8(v) => *v as u64,
-                    _ => 0,
-                };
-            }
-        }
-        if let Ok(rows) = db.query("SELECT count(*) FROM docs", &[]) {
-            if let Some(n) = rows.first().and_then(|r| r.values.first()) {
-                let n = match n {
-                    Value::Int4(v) => *v as u64,
-                    Value::Int8(v) => *v as u64,
-                    _ => 0,
-                };
-                summary.doc_upserts = n;
-            }
-        }
+        summary.code_upserts = table_row_count(db, SOURCE_TABLE);
+        summary.doc_upserts = table_row_count(db, DOCS_TABLE);
+        summary.md_doc_upserts = table_row_count(db, DOCS_MD_TABLE);
         eprintln!(
-            "ingest phase (quality-child): skipping walk; trusting existing src/docs rows ({} src, {} docs)",
-            summary.code_upserts, summary.doc_upserts,
+            "ingest phase (quality-child): skipping walk; trusting existing src/docs rows ({} src, {} docs, {} docs_md)",
+            summary.code_upserts, summary.doc_upserts, summary.md_doc_upserts,
         );
     }
 
     // Step 2: run the code-graph indexer over the `src` table.
-    if opts.skip_code_graph && summary.code_upserts > 0 {
+    let skip_code_index_for_resume = !is_quality_child
+        && matches!(
+            resume_from,
+            Some(crate::checkpoint::Phase::GraphRag) | Some(crate::checkpoint::Phase::Distill)
+        );
+    let has_targeted_code_work = match (&opts.only_paths, &code_only_paths) {
+        (Some(_), Some(paths)) => !paths.is_empty(),
+        (Some(_), None) => false,
+        (None, _) => summary.code_upserts > 0 || src_pruned > 0,
+    };
+
+    if opts.skip_code_graph && (summary.code_upserts > 0 || src_pruned > 0) {
         eprintln!("ingest phase: code-graph skipped (--skip-code-graph)");
-    } else if summary.code_upserts > 0 {
-        // Advance the resume checkpoint — we're about to enter the
-        // expensive parse/write phase.
+    } else if skip_code_index_for_resume {
+        eprintln!("ingest phase: code-graph skipped (resume past CodeIndex)");
+    } else if has_targeted_code_work {
         if !is_quality_child {
             crate::checkpoint::advance(
                 &opts.kb_dir,
@@ -437,54 +522,45 @@ pub fn ingest(db: &EmbeddedDatabase, opts: IngestOptions) -> Result<IngestSummar
             }
         );
         let code_started = Instant::now();
-        if opts.skip_cross_file_resolve {
-            eprintln!(
-                "ingest phase: --skip-cross-file-resolve requested, but published \
-                 heliosdb-nano does not expose that code-index option yet; using \
-                 engine default"
-            );
-        }
-        if opts.skip_code_refs {
-            eprintln!(
-                "ingest phase: --skip-code-refs requested, but published heliosdb-nano \
-                 does not expose that code-index option yet; using engine default"
-            );
-        }
-        let cio = CodeIndexOptions {
-            source_table: SOURCE_TABLE.to_string(),
-            embed_bodies: opts.with_embeddings,
-            embed_endpoint: None,
-            embed_bearer: None,
-            force_reparse: opts.force_reparse,
-            // Engine v3.21.0+ — auto parallelism (min(num_cpus, 8)),
-            // single chunk (max parse throughput for the pilot scale).
-            parallelism: None,
-            chunk_size: None,
-        };
-        // Bulk-write the code-graph: defer FK validation to COMMIT and put the
-        // storage layer in bulk-load mode for the duration of `code_index`. The
-        // KB is regenerable from source, so per-row FK enforcement isn't paying
-        // for itself here — and on engines with the FK-validation regression
-        // (heliosdb-nano v3.28.0+, which includes the pinned 3.36.1) per-write FK
-        // validation falls back to a linear scan that dominates ingest wall time
-        // (~93 min / 700 files unwrapped). Wrapping `code_index` in these SETs
-        // cuts the code-graph phase ~14× on the pilot portfolio. Both SETs are
-        // best-effort: an engine that doesn't recognise them leaves them as
-        // no-ops, so this is safe across the supported 3.x range. RESET after so
-        // the bulk-mode relaxations don't leak into later phases.
+        let mut cio = CodeIndexOptions::for_table(SOURCE_TABLE);
+        cio.embed_bodies = opts.with_embeddings;
+        cio.force_reparse = opts.force_reparse;
+        cio.skip_cross_file_resolve = opts.skip_cross_file_resolve;
+        cio.skip_symbol_refs = opts.skip_code_refs;
+        cio.only_paths = code_only_paths;
+
+        // Bulk-write the code-graph: bypass per-row FK validation and put the
+        // storage layer in bulk-load mode for the duration of `code_index`.
+        // The KB is regenerable from source, and Nano 5.0 supports
+        // `SET helios.fk_validation = 'off'` (falling back to deferred on
+        // older engines). Reset both after so settings don't leak.
         let bulk_enabled = db.execute("SET bulk_load_mode = true").is_ok();
-        let fk_deferred = db.execute("SET fk_validation = deferred").is_ok();
-        if bulk_enabled || fk_deferred {
+        let fk_mode = if db.execute("SET helios.fk_validation = 'off'").is_ok() {
+            Some("off")
+        } else if db.execute("SET fk_validation = deferred").is_ok() {
+            Some("deferred")
+        } else {
+            None
+        };
+        if bulk_enabled || fk_mode.is_some() {
             eprintln!(
                 "ingest phase: code-graph bulk-write mode (bulk_load_mode={}, fk_validation={})",
                 bulk_enabled,
-                if fk_deferred {
-                    "deferred"
-                } else {
-                    "engine-default"
-                }
+                fk_mode.unwrap_or("engine-default")
             );
         }
+        // Workaround for Nano 5.0 `code_graph`: its `force_reparse` path runs
+        // `TRUNCATE {tbl}` one table at a time without `CASCADE`, which fails
+        // silently on FK RESTRICT (`_hdb_code_symbols` referencing
+        // `_hdb_code_files`) and then calls `stored.clear()`, causing a
+        // duplicate-key error on `_hdb_code_files_unique`. Truncate with
+        // `CASCADE` up front while tables are unlocked in autocommit mode.
+        if opts.force_reparse && cio.only_paths.is_none() {
+            let _ = heliosdb_nano::sql::dict::reserved::engine_ddl(|| {
+                db.execute("TRUNCATE _hdb_code_files CASCADE")
+            });
+        }
+
         let result = if opts.with_embeddings {
             run_code_index_with_inproc_embedder(db, cio)
         } else {
@@ -493,11 +569,16 @@ pub fn ingest(db: &EmbeddedDatabase, opts: IngestOptions) -> Result<IngestSummar
         if bulk_enabled {
             let _ = db.execute("SET bulk_load_mode = false");
         }
-        if fk_deferred {
-            let _ = db.execute("RESET fk_validation");
+        match fk_mode {
+            Some("off") => {
+                let _ = db.execute("RESET helios.fk_validation");
+            }
+            Some("deferred") => {
+                let _ = db.execute("RESET fk_validation");
+            }
+            _ => {}
         }
-        // Note: the original code reached here as `match db.code_index(cio) {`.
-        // Bridging to keep the rest of the body unchanged below.
+
         match result.map_err(anyhow::Error::from) {
             Ok(s) => {
                 summary.code = Some(s);
@@ -506,30 +587,48 @@ pub fn ingest(db: &EmbeddedDatabase, opts: IngestOptions) -> Result<IngestSummar
                     code_started.elapsed().as_secs_f64()
                 );
             }
-            Err(e) => tracing::warn!("code_index failed: {e}"),
+            Err(e) => {
+                eprintln!("ingest warning: code_index failed: {e}");
+                tracing::warn!("code_index failed: {e}");
+            }
+        }
+
+        #[cfg(feature = "wrappers-semantic")]
+        if opts.with_embeddings {
+            let vec_started = Instant::now();
+            match crate::semantic_index::build_symbol_vector_index(db, opts.vector_compression) {
+                Ok(Some(vstats)) => {
+                    eprintln!(
+                        "ingest phase: persistent vector index done in {:.1} s — {} vectors (dim={}, pq={}, ram_vec_bytes={})",
+                        vec_started.elapsed().as_secs_f64(),
+                        vstats.vectors,
+                        vstats.dimension,
+                        vstats.pq_active,
+                        vstats.ram_vector_bytes,
+                    );
+                    summary.semantic_index = Some(vstats);
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    eprintln!("ingest warning: build_symbol_vector_index failed: {e}");
+                    tracing::warn!("build_symbol_vector_index failed: {e}");
+                }
+            }
         }
     }
 
-    // Step 3: run the graph-rag doc ingester. Two passes:
-    //   * `docs`   — chunked one-per-row (unstructured text, configs,
-    //                PDFs, DOCX, XLSX). No structural splitter would
-    //                give better chunks here.
-    //   * `docs_md` — chunked by Markdown ATX headings. Produces
-    //                `DocSection` + `DocChunk` nodes connected by
-    //                `PART_OF` edges, so `helios_graphrag_search`
-    //                can return the smallest matching section instead
-    //                of the whole file. This is what makes the plugin
-    //                competitive with PageIndex-style doc retrieval.
+    // Step 3: run the graph-rag doc ingester + entity linker (skipped on
+    // the background-quality child since the parent already built them,
+    // and skipped when resuming directly at Phase::Distill).
     let has_row_docs = summary.doc_upserts + summary.binary_upserts > 0;
     let has_md_docs = summary.md_doc_upserts > 0;
-    if has_row_docs || has_md_docs {
-        if !is_quality_child {
-            crate::checkpoint::advance(
-                &opts.kb_dir,
-                &source_root_str,
-                crate::checkpoint::Phase::GraphRag,
-            )?;
-        }
+    let skip_graphrag_for_resume = matches!(resume_from, Some(crate::checkpoint::Phase::Distill));
+    if !is_quality_child && !skip_graphrag_for_resume && (has_row_docs || has_md_docs) {
+        crate::checkpoint::advance(
+            &opts.kb_dir,
+            &source_root_str,
+            crate::checkpoint::Phase::GraphRag,
+        )?;
         eprintln!(
             "ingest phase: starting graph-rag doc projection ({} row-mode + {} heading-mode docs)",
             summary.doc_upserts + summary.binary_upserts,
@@ -546,7 +645,10 @@ pub fn ingest(db: &EmbeddedDatabase, opts: IngestOptions) -> Result<IngestSummar
             };
             match db.graph_rag_ingest_docs(&opts2) {
                 Ok(s) => summary.docs = Some(s),
-                Err(e) => tracing::warn!("graph_rag_ingest_docs(row) failed: {e}"),
+                Err(e) => {
+                    eprintln!("ingest warning: graph_rag_ingest_docs(row) failed: {e}");
+                    tracing::warn!("graph_rag_ingest_docs(row) failed: {e}");
+                }
             }
         }
         if has_md_docs {
@@ -559,7 +661,10 @@ pub fn ingest(db: &EmbeddedDatabase, opts: IngestOptions) -> Result<IngestSummar
             };
             match db.graph_rag_ingest_docs(&opts_md) {
                 Ok(s) => summary.docs_md = Some(s),
-                Err(e) => tracing::warn!("graph_rag_ingest_docs(headings) failed: {e}"),
+                Err(e) => {
+                    eprintln!("ingest warning: graph_rag_ingest_docs(headings) failed: {e}");
+                    tracing::warn!("graph_rag_ingest_docs(headings) failed: {e}");
+                }
             }
         }
         eprintln!(
@@ -568,18 +673,7 @@ pub fn ingest(db: &EmbeddedDatabase, opts: IngestOptions) -> Result<IngestSummar
         );
 
         // Step 3b: entity linker — emit `MENTIONS` edges from
-        // doc/email/issue text nodes to `_hdb_code_symbols` whose
-        // `qualified` name appears as a whole word in the text.
-        // This is what lets `helios_graphrag_search "FastEmbedder"`
-        // traverse from a README mention to the actual code symbol
-        // in one round-trip instead of two.
-        //
-        // Plugin-side bulk path (see `crate::linker`): the engine's
-        // `link_exact_qualified` was ~89 min on the pilot Nano
-        // corpus (70k edges via per-row implicit-txn INSERTs). The
-        // plugin's `link_mentions_bulk` does the same computation
-        // but streams batches to a tempfile and applies them via
-        // `execute_batch` under `SET bulk_load_mode = true`.
+        // doc/email/issue text nodes to `_hdb_code_symbols`.
         if opts.skip_linker {
             eprintln!("ingest phase: linker skipped (--skip-linker)");
         } else {
@@ -593,92 +687,96 @@ pub fn ingest(db: &EmbeddedDatabase, opts: IngestOptions) -> Result<IngestSummar
                     );
                     summary.links = Some(stats);
                 }
-                Err(e) => tracing::warn!("link_mentions_bulk failed: {e}"),
+                Err(e) => {
+                    eprintln!("ingest warning: link_mentions_bulk failed: {e}");
+                    tracing::warn!("link_mentions_bulk failed: {e}");
+                }
             }
         }
+    }
 
-        // Step 3c — pre-distillation (Layer 3). Populates the plugin's
-        // `_hdb_plugin_symbol_cards` + `_hdb_plugin_repomap_cards`
-        // tables that back the `helios_repo_summary` /
-        // `helios_symbol_card` wrappers. Heuristic-only (no LLM); see
-        // `src/distill.rs`. Skipped on the quality-child path — the
-        // parent owns the distill pass.
-        if !is_quality_child {
-            crate::checkpoint::advance(
-                &opts.kb_dir,
-                &source_root_str,
-                crate::checkpoint::Phase::Distill,
-            )?;
-            let distill_started = Instant::now();
-            // Order matters: symbol cards first (PageRank's per-symbol
-            // doc1l projection wants them already in place for the
-            // repomap top-symbol JSON).
-            let sym_stats = match crate::distill::build_symbol_cards(db) {
-                Ok(s) => s,
-                Err(e) => {
-                    tracing::warn!("distill::build_symbol_cards failed: {e}");
-                    crate::distill::DistillStats::default()
-                }
-            };
-            let repo_stats = match crate::distill::build_repomap_cards(db) {
-                Ok(s) => s,
-                Err(e) => {
-                    tracing::warn!("distill::build_repomap_cards failed: {e}");
-                    crate::distill::DistillStats::default()
-                }
-            };
+    // Step 3c — pre-distillation (Layer 3). Runs unconditionally for
+    // code-bearing KBs (including code-only repos with zero docs/markdown).
+    let has_code_symbols = !opts.skip_code_graph
+        && (summary.code_upserts > 0
+            || src_pruned > 0
+            || table_row_count(db, "_hdb_code_symbols") > 0);
+    if !is_quality_child && has_code_symbols {
+        crate::checkpoint::advance(
+            &opts.kb_dir,
+            &source_root_str,
+            crate::checkpoint::Phase::Distill,
+        )?;
+        let distill_started = Instant::now();
+        // Order matters: symbol cards first (PageRank's per-symbol
+        // doc1l projection wants them already in place for the
+        // repomap top-symbol JSON).
+        let sym_stats = match crate::distill::build_symbol_cards(db) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("ingest warning: distill::build_symbol_cards failed: {e}");
+                tracing::warn!("distill::build_symbol_cards failed: {e}");
+                crate::distill::DistillStats::default()
+            }
+        };
+        let repo_stats = match crate::distill::build_repomap_cards(db) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("ingest warning: distill::build_repomap_cards failed: {e}");
+                tracing::warn!("distill::build_repomap_cards failed: {e}");
+                crate::distill::DistillStats::default()
+            }
+        };
+        eprintln!(
+            "ingest phase: distill done in {:.1} s — {} symbol cards ({} unchanged, scanned {}), \
+             {} file cards (pagerank {} iters, converged={})",
+            distill_started.elapsed().as_secs_f64(),
+            sym_stats.symbols_written,
+            sym_stats.symbols_unchanged,
+            sym_stats.symbols_scanned,
+            repo_stats.files_written,
+            repo_stats.pagerank_iters,
+            repo_stats.pagerank_converged,
+        );
+        summary.distill = Some(DistillSummary {
+            symbols_written: sym_stats.symbols_written,
+            symbols_unchanged: sym_stats.symbols_unchanged,
+            files_written: repo_stats.files_written,
+            pagerank_iters: repo_stats.pagerank_iters,
+            pagerank_converged: repo_stats.pagerank_converged,
+        });
+
+        // Phase 2 — opt-in LLM distillation.
+        if let Some(ref llm_opts) = opts.llm_distill {
+            let llm_started = Instant::now();
             eprintln!(
-                "ingest phase: distill done in {:.1} s — {} symbol cards ({} unchanged, scanned {}), \
-                 {} file cards (pagerank {} iters, converged={})",
-                distill_started.elapsed().as_secs_f64(),
-                sym_stats.symbols_written,
-                sym_stats.symbols_unchanged,
-                sym_stats.symbols_scanned,
-                repo_stats.files_written,
-                repo_stats.pagerank_iters,
-                repo_stats.pagerank_converged,
+                "ingest phase: LLM distill starting — endpoint={} model={} concurrency={}",
+                llm_opts.endpoint, llm_opts.model, llm_opts.concurrency
             );
-            summary.distill = Some(DistillSummary {
-                symbols_written: sym_stats.symbols_written,
-                symbols_unchanged: sym_stats.symbols_unchanged,
-                files_written: repo_stats.files_written,
-                pagerank_iters: repo_stats.pagerank_iters,
-                pagerank_converged: repo_stats.pagerank_converged,
-            });
-
-            // Phase 2 — opt-in LLM distillation. Runs AFTER the
-            // heuristic build_symbol_cards so the LLM has the
-            // signature + doc1l + body excerpt available, and so
-            // re-runs are cheap (only new/changed symbols hit the
-            // LLM endpoint).
-            if let Some(ref llm_opts) = opts.llm_distill {
-                let llm_started = Instant::now();
-                eprintln!(
-                    "ingest phase: LLM distill starting — endpoint={} model={} concurrency={}",
-                    llm_opts.endpoint, llm_opts.model, llm_opts.concurrency
-                );
-                match crate::distill::build_llm_summaries(db, llm_opts) {
-                    Ok(stats) => {
-                        eprintln!(
-                            "ingest phase: LLM distill done in {:.1} s — {}/{} written ({} unchanged, {} failed), \
-                             tokens prompt={} completion={}",
-                            llm_started.elapsed().as_secs_f64(),
-                            stats.written,
-                            stats.candidates,
-                            stats.unchanged,
-                            stats.failed,
-                            stats.total_prompt_tokens,
-                            stats.total_completion_tokens,
-                        );
-                        summary.llm_distill = Some(LlmDistillSummary {
-                            written: stats.written,
-                            unchanged: stats.unchanged,
-                            failed: stats.failed,
-                            total_prompt_tokens: stats.total_prompt_tokens,
-                            total_completion_tokens: stats.total_completion_tokens,
-                        });
-                    }
-                    Err(e) => tracing::warn!("build_llm_summaries failed: {e}"),
+            match crate::distill::build_llm_summaries(db, llm_opts) {
+                Ok(stats) => {
+                    eprintln!(
+                        "ingest phase: LLM distill done in {:.1} s — {}/{} written ({} unchanged, {} failed), \
+                         tokens prompt={} completion={}",
+                        llm_started.elapsed().as_secs_f64(),
+                        stats.written,
+                        stats.candidates,
+                        stats.unchanged,
+                        stats.failed,
+                        stats.total_prompt_tokens,
+                        stats.total_completion_tokens,
+                    );
+                    summary.llm_distill = Some(LlmDistillSummary {
+                        written: stats.written,
+                        unchanged: stats.unchanged,
+                        failed: stats.failed,
+                        total_prompt_tokens: stats.total_prompt_tokens,
+                        total_completion_tokens: stats.total_completion_tokens,
+                    });
+                }
+                Err(e) => {
+                    eprintln!("ingest warning: build_llm_summaries failed: {e}");
+                    tracing::warn!("build_llm_summaries failed: {e}");
                 }
             }
         }
@@ -695,13 +793,276 @@ pub fn ingest(db: &EmbeddedDatabase, opts: IngestOptions) -> Result<IngestSummar
     Ok(summary)
 }
 
+#[derive(Default)]
+struct SeenPaths {
+    src: HashSet<String>,
+    docs: HashSet<String>,
+    md: HashSet<String>,
+}
+
+struct PruneOutcome {
+    src_pruned: u64,
+    stale_doc_paths: Vec<String>,
+}
+
+struct OnlyPathsOutcome {
+    src_pruned: u64,
+    src_paths: Vec<String>,
+    stale_doc_paths: Vec<String>,
+}
+
+fn table_row_count(db: &EmbeddedDatabase, table: &str) -> u64 {
+    let sql = format!("SELECT count(*) FROM {table}");
+    let Ok(rows) = db.query(&sql, &[]) else {
+        return 0;
+    };
+    match rows.first().and_then(|r| r.values.first()) {
+        Some(Value::Int4(v)) if *v >= 0 => *v as u64,
+        Some(Value::Int8(v)) if *v >= 0 => *v as u64,
+        Some(Value::Int2(v)) if *v >= 0 => *v as u64,
+        _ => 0,
+    }
+}
+
+fn normalize_only_paths(root: &Path, raw: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(raw.len());
+    let mut dedup = HashSet::new();
+    for item in raw {
+        let p = Path::new(item.trim());
+        let rel = if p.is_absolute() {
+            p.strip_prefix(root).unwrap_or(p)
+        } else {
+            p
+        };
+        let mut s = rel.to_string_lossy().replace('\\', "/");
+        while let Some(stripped) = s.strip_prefix("./") {
+            s = stripped.to_string();
+        }
+        while let Some(stripped) = s.strip_prefix('/') {
+            s = stripped.to_string();
+        }
+        if !s.is_empty() && dedup.insert(s.clone()) {
+            out.push(s);
+        }
+    }
+    out
+}
+
+fn is_skipped_rel_path(rel: &str) -> bool {
+    rel.split('/').any(|comp| {
+        comp == ".helios-kb"
+            || comp == ".helios-index"
+            || comp.starts_with('.') && comp != "."
+            || SKIP_DIRS.contains(&comp)
+    })
+}
+
+fn delete_path_from_table(db: &EmbeddedDatabase, table: &str, path: &str) -> Result<u64> {
+    let sql = format!("DELETE FROM {table} WHERE path = $1");
+    match db.execute_params(&sql, &[Value::String(path.to_string())]) {
+        Ok(n) => Ok(n),
+        Err(_) => Ok(0),
+    }
+}
+
+fn prune_stale_table(
+    db: &EmbeddedDatabase,
+    table: &str,
+    keep: &HashSet<String>,
+) -> Result<Vec<String>> {
+    let sql = format!("SELECT path FROM {table}");
+    let Ok(rows) = db.query(&sql, &[]) else {
+        return Ok(Vec::new());
+    };
+    let mut stale = Vec::new();
+    for row in rows {
+        if let Some(Value::String(p)) = row.values.first() {
+            if !keep.contains(p) {
+                stale.push(p.clone());
+            }
+        }
+    }
+    for p in &stale {
+        let del = format!("DELETE FROM {table} WHERE path = $1");
+        let _ = db.execute_params(&del, &[Value::String(p.clone())]);
+    }
+    Ok(stale)
+}
+
+fn prune_after_full_walk(
+    db: &EmbeddedDatabase,
+    seen: &SeenPaths,
+    summary: &mut IngestSummary,
+) -> Result<PruneOutcome> {
+    let stale_src = prune_stale_table(db, SOURCE_TABLE, &seen.src)?;
+    for p in &stale_src {
+        let _ = delete_path_from_table(db, "_hdb_plugin_repomap_cards", p);
+    }
+    let mut stale_docs = prune_stale_table(db, DOCS_TABLE, &seen.docs)?;
+    let stale_md = prune_stale_table(db, DOCS_MD_TABLE, &seen.md)?;
+    stale_docs.extend(stale_md);
+
+    let total_pruned = (stale_src.len() + stale_docs.len()) as u64;
+    summary.files_pruned += total_pruned;
+    Ok(PruneOutcome {
+        src_pruned: stale_src.len() as u64,
+        stale_doc_paths: stale_docs,
+    })
+}
+
+fn prune_doc_graph_nodes(db: &EmbeddedDatabase, doc_paths: &[String]) -> Result<()> {
+    if doc_paths.is_empty() {
+        return Ok(());
+    }
+    let Ok(rows) = db.query(
+        "SELECT node_id, source_ref FROM _hdb_graph_nodes WHERE source_ref LIKE 'doc:%'",
+        &[],
+    ) else {
+        return Ok(());
+    };
+    let mut target_ids: Vec<i64> = Vec::new();
+    for row in rows {
+        let nid = match row.values.first() {
+            Some(Value::Int8(n)) => *n,
+            Some(Value::Int4(n)) => *n as i64,
+            Some(Value::Int2(n)) => *n as i64,
+            _ => continue,
+        };
+        let Some(Value::String(sref)) = row.values.get(1) else {
+            continue;
+        };
+        let matches = doc_paths.iter().any(|p| {
+            let exact = format!("doc:{p}");
+            sref == &exact || sref.starts_with(&format!("{exact}:"))
+        });
+        if matches {
+            target_ids.push(nid);
+        }
+    }
+    for chunk in target_ids.chunks(250) {
+        let csv = chunk
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        let _ = db.execute(&format!(
+            "DELETE FROM _hdb_graph_edges WHERE from_node IN ({csv})"
+        ));
+        let _ = db.execute(&format!(
+            "DELETE FROM _hdb_graph_edges WHERE to_node IN ({csv})"
+        ));
+        let _ = db.execute(&format!(
+            "DELETE FROM _hdb_graph_nodes WHERE node_id IN ({csv})"
+        ));
+    }
+    Ok(())
+}
+
+fn upsert_only_paths(
+    db: &EmbeddedDatabase,
+    opts: &IngestOptions,
+    rel_paths: &[String],
+    summary: &mut IngestSummary,
+) -> Result<OnlyPathsOutcome> {
+    let linguist_skip = load_linguist_generated_globset(&opts.source_root);
+    let mut seen = SeenPaths::default();
+    let mut src_paths: Vec<String> = Vec::new();
+    let mut src_pruned: u64 = 0;
+    let mut stale_doc_paths: Vec<String> = Vec::new();
+
+    for rel in rel_paths {
+        let abs = opts.source_root.join(rel);
+        let skip_or_missing = is_skipped_rel_path(rel) || !abs.is_file();
+        if skip_or_missing {
+            let removed_src = delete_path_from_table(db, SOURCE_TABLE, rel)?;
+            let removed_doc = delete_path_from_table(db, DOCS_TABLE, rel)?;
+            let removed_md = delete_path_from_table(db, DOCS_MD_TABLE, rel)?;
+            let _ = delete_path_from_table(db, "_hdb_plugin_repomap_cards", rel);
+            if removed_src > 0 {
+                src_pruned += removed_src;
+                src_paths.push(rel.clone());
+            } else {
+                // Even if `src` lacked the row, `_hdb_code_files` may still carry it.
+                src_paths.push(rel.clone());
+            }
+            if removed_doc > 0 || removed_md > 0 {
+                stale_doc_paths.push(rel.clone());
+            }
+            summary.files_pruned += removed_src + removed_doc + removed_md;
+            continue;
+        }
+
+        summary.files_seen += 1;
+        let meta = match std::fs::metadata(&abs) {
+            Ok(m) => m,
+            Err(_) => {
+                summary.skipped += 1;
+                continue;
+            }
+        };
+        if meta.len() > MAX_FILE_BYTES {
+            summary.skipped += 1;
+            continue;
+        }
+
+        let class = classify(&abs);
+        // Clean stale cross-class entries or prior doc chunks for the modified path.
+        match class {
+            Class::Code(_) | Class::Notebook => {
+                if delete_path_from_table(db, DOCS_TABLE, rel)? > 0
+                    || delete_path_from_table(db, DOCS_MD_TABLE, rel)? > 0
+                {
+                    stale_doc_paths.push(rel.clone());
+                }
+            }
+            Class::CodeAndDoc(_) => {
+                if delete_path_from_table(db, DOCS_TABLE, rel)? > 0 {
+                    stale_doc_paths.push(rel.clone());
+                }
+                stale_doc_paths.push(rel.clone());
+            }
+            Class::Text | Class::Pdf | Class::Docx | Class::Xlsx => {
+                if delete_path_from_table(db, SOURCE_TABLE, rel)? > 0 {
+                    src_pruned += 1;
+                    src_paths.push(rel.clone());
+                }
+                if delete_path_from_table(db, DOCS_MD_TABLE, rel)? > 0 {
+                    stale_doc_paths.push(rel.clone());
+                }
+                stale_doc_paths.push(rel.clone());
+            }
+            Class::Skip => {}
+        }
+
+        ingest_single_file(
+            db,
+            opts,
+            &abs,
+            rel,
+            class,
+            linguist_skip.as_ref(),
+            summary,
+            &mut seen,
+        )?;
+        if seen.src.contains(rel) {
+            src_paths.push(rel.clone());
+        }
+    }
+
+    Ok(OnlyPathsOutcome {
+        src_pruned,
+        src_paths,
+        stale_doc_paths,
+    })
+}
+
 /// Walk the source tree, classify each file, upsert into `src` /
 /// `docs`. The caller wraps this in a transaction (see `ingest`).
 fn walk_and_upsert(
     db: &EmbeddedDatabase,
     opts: &IngestOptions,
     summary: &mut IngestSummary,
-) -> Result<()> {
+) -> Result<SeenPaths> {
     let walker = WalkBuilder::new(&opts.source_root)
         .hidden(true) // skip dot-files / dot-dirs (incl. .git, .helios-kb)
         .git_ignore(true) // honour .gitignore
@@ -725,6 +1086,7 @@ fn walk_and_upsert(
     // the walk so we don't re-parse per file. Empty / missing →
     // `None`, and we fall back to the `is_generated_file` 4-KiB peek.
     let linguist_skip = load_linguist_generated_globset(&opts.source_root);
+    let mut seen = SeenPaths::default();
 
     let mut last_progress_at = Instant::now();
     let mut last_progress_files: u64 = 0;
@@ -785,91 +1147,122 @@ fn walk_and_upsert(
 
         let class = classify(path);
         let rel = relative_path(path, &opts.source_root);
+        ingest_single_file(
+            db,
+            opts,
+            path,
+            &rel,
+            class,
+            linguist_skip.as_ref(),
+            summary,
+            &mut seen,
+        )?;
+    }
+    Ok(seen)
+}
 
-        // Generated-file skip path A: `.gitattributes linguist-generated`
-        // glob match against the relative path.  Same scope as the
-        // content-marker check (Code / Notebook only).
-        if matches!(class, Class::Code(_) | Class::Notebook) {
-            if let Some(set) = linguist_skip.as_ref() {
-                if set.is_match(&rel) {
-                    summary.skipped += 1;
-                    continue;
-                }
+#[allow(clippy::too_many_arguments)]
+fn ingest_single_file(
+    db: &EmbeddedDatabase,
+    opts: &IngestOptions,
+    path: &Path,
+    rel: &str,
+    class: Class<'static>,
+    linguist_skip: Option<&GlobSet>,
+    summary: &mut IngestSummary,
+    seen: &mut SeenPaths,
+) -> Result<()> {
+    // Generated-file skip path A: `.gitattributes linguist-generated`
+    // glob match against the relative path. Same scope as the
+    // content-marker check (Code / Notebook only).
+    if matches!(class, Class::Code(_) | Class::Notebook) {
+        if let Some(set) = linguist_skip {
+            if set.is_match(rel) {
+                summary.skipped += 1;
+                return Ok(());
             }
         }
+    }
 
-        // Generated-file skip path B: peek the first 4 KiB for the
-        // canonical "@generated" marker (Facebook / Google / Bazel
-        // convention). Only applied to Code / Notebook classes —
-        // text and binary doc extraction shouldn't be skipped.
-        if matches!(class, Class::Code(_) | Class::Notebook) && is_generated_file(path) {
+    // Generated-file skip path B: peek the first 4 KiB for the
+    // canonical "@generated" marker. Only applied to Code / Notebook classes.
+    if matches!(class, Class::Code(_) | Class::Notebook) && is_generated_file(path) {
+        summary.skipped += 1;
+        return Ok(());
+    }
+
+    match class {
+        Class::Code(lang) => match read_utf8_text(path) {
+            Ok(Some(content)) => {
+                upsert_src(db, rel, &content, lang)?;
+                summary.code_upserts += 1;
+                seen.src.insert(rel.to_string());
+            }
+            Ok(None) => summary.skipped += 1,
+            Err(e) => record_read_error(summary, path, &e.to_string()),
+        },
+        Class::CodeAndDoc(lang) => match read_utf8_text(path) {
+            Ok(Some(content)) => {
+                upsert_src(db, rel, &content, lang)?;
+                summary.code_upserts += 1;
+                upsert_doc_md(db, rel, &content)?;
+                summary.md_doc_upserts += 1;
+                seen.src.insert(rel.to_string());
+                seen.md.insert(rel.to_string());
+            }
+            Ok(None) => summary.skipped += 1,
+            Err(e) => record_read_error(summary, path, &e.to_string()),
+        },
+        Class::Text => match read_utf8_text(path) {
+            Ok(Some(content)) => {
+                upsert_doc(db, rel, &content, "text")?;
+                summary.doc_upserts += 1;
+                seen.docs.insert(rel.to_string());
+            }
+            Ok(None) => summary.skipped += 1,
+            Err(e) => record_read_error(summary, path, &e.to_string()),
+        },
+        Class::Notebook => match extract_ipynb(path) {
+            Ok((src_text, lang)) if !src_text.trim().is_empty() => {
+                upsert_src(db, rel, &src_text, lang)?;
+                summary.code_upserts += 1;
+                seen.src.insert(rel.to_string());
+            }
+            Ok(_) => record_read_error(summary, path, "notebook had no code cells"),
+            Err(e) => record_read_error(summary, path, &e.to_string()),
+        },
+        Class::Pdf if opts.include_binary_docs => match extract_pdf(path) {
+            Ok(text) if !text.trim().is_empty() => {
+                upsert_doc(db, rel, &text, "pdf")?;
+                summary.binary_upserts += 1;
+                seen.docs.insert(rel.to_string());
+            }
+            Ok(_) => record_read_error(summary, path, "PDF produced empty text"),
+            Err(e) => record_read_error(summary, path, &e.to_string()),
+        },
+        Class::Docx if opts.include_binary_docs => match extract_docx(path) {
+            Ok(text) if !text.trim().is_empty() => {
+                upsert_doc(db, rel, &text, "docx")?;
+                summary.binary_upserts += 1;
+                seen.docs.insert(rel.to_string());
+            }
+            Ok(_) => record_read_error(summary, path, "DOCX produced empty text"),
+            Err(e) => record_read_error(summary, path, &e.to_string()),
+        },
+        Class::Xlsx if opts.include_binary_docs => match extract_xlsx(path) {
+            Ok(text) if !text.trim().is_empty() => {
+                upsert_doc(db, rel, &text, "xlsx")?;
+                summary.binary_upserts += 1;
+                seen.docs.insert(rel.to_string());
+            }
+            Ok(_) => record_read_error(summary, path, "XLSX produced empty text"),
+            Err(e) => record_read_error(summary, path, &e.to_string()),
+        },
+        Class::Pdf | Class::Docx | Class::Xlsx => {
             summary.skipped += 1;
-            continue;
         }
-
-        match class {
-            Class::Code(lang) => match read_utf8(path) {
-                Ok(content) => {
-                    upsert_src(db, &rel, &content, lang)?;
-                    summary.code_upserts += 1;
-                }
-                Err(e) => record_read_error(summary, path, &e.to_string()),
-            },
-            Class::CodeAndDoc(lang) => match read_utf8(path) {
-                Ok(content) => {
-                    upsert_src(db, &rel, &content, lang)?;
-                    summary.code_upserts += 1;
-                    upsert_doc_md(db, &rel, &content)?;
-                    summary.md_doc_upserts += 1;
-                }
-                Err(e) => record_read_error(summary, path, &e.to_string()),
-            },
-            Class::Text => match read_utf8(path) {
-                Ok(content) => {
-                    upsert_doc(db, &rel, &content, "text")?;
-                    summary.doc_upserts += 1;
-                }
-                Err(e) => record_read_error(summary, path, &e.to_string()),
-            },
-            Class::Notebook => match extract_ipynb(path) {
-                Ok((src_text, lang)) if !src_text.trim().is_empty() => {
-                    upsert_src(db, &rel, &src_text, lang)?;
-                    summary.code_upserts += 1;
-                }
-                Ok(_) => record_read_error(summary, path, "notebook had no code cells"),
-                Err(e) => record_read_error(summary, path, &e.to_string()),
-            },
-            Class::Pdf if opts.include_binary_docs => match extract_pdf(path) {
-                Ok(text) if !text.trim().is_empty() => {
-                    upsert_doc(db, &rel, &text, "pdf")?;
-                    summary.binary_upserts += 1;
-                }
-                Ok(_) => record_read_error(summary, path, "PDF produced empty text"),
-                Err(e) => record_read_error(summary, path, &e.to_string()),
-            },
-            Class::Docx if opts.include_binary_docs => match extract_docx(path) {
-                Ok(text) if !text.trim().is_empty() => {
-                    upsert_doc(db, &rel, &text, "docx")?;
-                    summary.binary_upserts += 1;
-                }
-                Ok(_) => record_read_error(summary, path, "DOCX produced empty text"),
-                Err(e) => record_read_error(summary, path, &e.to_string()),
-            },
-            Class::Xlsx if opts.include_binary_docs => match extract_xlsx(path) {
-                Ok(text) if !text.trim().is_empty() => {
-                    upsert_doc(db, &rel, &text, "xlsx")?;
-                    summary.binary_upserts += 1;
-                }
-                Ok(_) => record_read_error(summary, path, "XLSX produced empty text"),
-                Err(e) => record_read_error(summary, path, &e.to_string()),
-            },
-            Class::Pdf | Class::Docx | Class::Xlsx => {
-                // include_binary_docs disabled — silent skip
-                summary.skipped += 1;
-            }
-            Class::Skip => {
-                summary.skipped += 1;
-            }
+        Class::Skip => {
+            summary.skipped += 1;
         }
     }
     Ok(())
@@ -1082,16 +1475,21 @@ fn upsert_doc(db: &EmbeddedDatabase, path: &str, content: &str, kind: &str) -> R
     Ok(())
 }
 
-fn read_utf8(path: &Path) -> Result<String> {
+fn read_utf8_text(path: &Path) -> Result<Option<String>> {
     let bytes = std::fs::read(path)?;
-    String::from_utf8(bytes).map_err(|e| anyhow::anyhow!("not utf-8: {e}"))
+    if bytes[..bytes.len().min(8192)].contains(&0) {
+        return Ok(None);
+    }
+    String::from_utf8(bytes)
+        .map(Some)
+        .map_err(|e| anyhow::anyhow!("not utf-8: {e}"))
 }
 
 fn relative_path(path: &Path, root: &Path) -> String {
     path.strip_prefix(root)
         .unwrap_or(path)
         .to_string_lossy()
-        .into_owned()
+        .replace('\\', "/")
 }
 
 /// Extract concatenated code from a Jupyter `.ipynb` notebook + the

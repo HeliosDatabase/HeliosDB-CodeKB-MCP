@@ -237,6 +237,25 @@ pub fn cache_stats() -> (u64, u64, usize, usize) {
     (g.hits, g.misses, g.map.len(), g.cap)
 }
 
+/// Cache telemetry formatted to match the `/info` JSON schema.
+#[allow(dead_code)]
+pub fn cache_stats_json() -> JsonValue {
+    let (hits, misses, size, capacity) = cache_stats();
+    let total = hits + misses;
+    let hit_rate = if total == 0 {
+        0.0
+    } else {
+        hits as f64 / total as f64
+    };
+    json!({
+        "size": size,
+        "capacity": capacity,
+        "hits": hits,
+        "misses": misses,
+        "hit_rate": hit_rate,
+    })
+}
+
 // ---------------------------------------------------------------------------
 // Mega-tool — one helios(action, args) tool that covers every wrapper
 // ---------------------------------------------------------------------------
@@ -250,13 +269,17 @@ pub const MEGA_TOOL_NAME: &str = "helios";
 /// the plugin and engine expose.
 pub fn mega_tool_descriptor() -> JsonValue {
     let plugin_actions = plugin_action_names().join(", ");
-    let action_enum = vec![
+    let mut action_enum = vec![
         "ask",
         "repo_summary",
         "file_lookup",
         "doc_lookup",
         "outline_first",
         "doc_drill",
+    ];
+    #[cfg(feature = "wrappers-semantic")]
+    action_enum.push("semantic_filter");
+    action_enum.extend_from_slice(&[
         "git_summary",
         "symbol_card",
         "query",
@@ -269,7 +292,7 @@ pub fn mega_tool_descriptor() -> JsonValue {
         "lsp_document_symbols",
         "ast_diff",
         "list_actions",
-    ];
+    ]);
     let mut tool = json!({
         "name": MEGA_TOOL_NAME,
         "description": format!(
@@ -915,6 +938,86 @@ fn first_backtick_term(question: &str) -> Option<String> {
     }
 }
 
+fn is_question_or_english_stopword(word: &str) -> bool {
+    matches!(
+        word.to_ascii_lowercase().as_str(),
+        "where"
+            | "what"
+            | "when"
+            | "which"
+            | "who"
+            | "whom"
+            | "whose"
+            | "why"
+            | "how"
+            | "explain"
+            | "describe"
+            | "show"
+            | "list"
+            | "find"
+            | "tell"
+            | "give"
+            | "check"
+            | "compare"
+            | "summarize"
+            | "trace"
+            | "walk"
+            | "does"
+            | "do"
+            | "did"
+            | "is"
+            | "are"
+            | "was"
+            | "were"
+            | "be"
+            | "been"
+            | "can"
+            | "could"
+            | "should"
+            | "would"
+            | "will"
+            | "may"
+            | "might"
+            | "must"
+            | "have"
+            | "has"
+            | "had"
+            | "the"
+            | "this"
+            | "that"
+            | "these"
+            | "those"
+            | "there"
+            | "here"
+            | "in"
+            | "on"
+            | "at"
+            | "by"
+            | "for"
+            | "with"
+            | "from"
+            | "to"
+            | "of"
+            | "and"
+            | "or"
+            | "an"
+            | "as"
+            | "if"
+            | "it"
+            | "its"
+            | "my"
+            | "our"
+            | "your"
+            | "all"
+            | "any"
+            | "no"
+            | "not"
+            | "yes"
+            | "please"
+            | "help"
+    )
+}
+
 fn likely_symbol_term(question: &str) -> Option<String> {
     if let Some(term) = first_backtick_term(question) {
         return Some(term);
@@ -923,9 +1026,14 @@ fn likely_symbol_term(question: &str) -> Option<String> {
         .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == ':'))
         .filter(|s| !s.is_empty())
         .find(|s| {
-            s.contains("::")
-                || s.chars().any(|c| c == '_')
-                || s.chars().any(|c| c.is_ascii_uppercase())
+            let has_scope = s.contains("::");
+            let has_underscore = s.contains('_');
+            let has_internal_upper = s.chars().skip(1).any(|c| c.is_ascii_uppercase());
+            let starts_upper = s.chars().next().is_some_and(|c| c.is_ascii_uppercase());
+            has_scope
+                || has_underscore
+                || has_internal_upper
+                || (starts_upper && s.len() >= 2 && !is_question_or_english_stopword(s))
         })
         .map(str::to_string)
 }
@@ -939,28 +1047,67 @@ fn likely_path_term(question: &str) -> Option<String> {
     }
     question
         .split(|c: char| c.is_whitespace() || matches!(c, ',' | ':' | ';' | '(' | ')' | '[' | ']'))
-        .map(|s| s.trim_matches(|c: char| matches!(c, '"' | '\'' | '`' | '.')))
+        .map(|s| s.trim_matches(|c: char| matches!(c, '"' | '\'' | '`' | '.' | '?' | '!')))
         .find(|s| looks_like_path_token(s))
         .map(str::to_string)
 }
 
 fn looks_like_path_token(s: &str) -> bool {
-    if s.is_empty() {
+    if s.is_empty() || s.contains("://") {
         return false;
     }
     let lower = s.to_ascii_lowercase();
-    s.contains('/')
-        || [
-            ".rs", ".py", ".ts", ".tsx", ".js", ".jsx", ".go", ".java", ".kt", ".cs", ".cpp", ".c",
-            ".h", ".hpp", ".md", ".mdx", ".toml", ".yaml", ".yml", ".json", ".sql", ".proto",
-            ".graphql",
-        ]
-        .iter()
-        .any(|ext| lower.ends_with(ext))
+    if [
+        ".rs", ".py", ".ts", ".tsx", ".js", ".jsx", ".go", ".java", ".kt", ".cs", ".cpp", ".c",
+        ".h", ".hpp", ".md", ".mdx", ".toml", ".yaml", ".yml", ".json", ".sql", ".proto",
+        ".graphql",
+    ]
+    .iter()
+    .any(|ext| lower.ends_with(ext))
         || matches!(
             lower.as_str(),
             "readme" | "readme.md" | "changelog" | "changelog.md"
         )
+    {
+        return true;
+    }
+    if !s.contains('/') {
+        return false;
+    }
+    if s.starts_with("./") || s.starts_with("../") || (s.starts_with('/') && s.len() > 2) {
+        return true;
+    }
+    if s.matches('/').count() >= 2 || s.contains('_') {
+        return true;
+    }
+    let Some(first) = lower.split('/').next() else {
+        return false;
+    };
+    matches!(
+        first,
+        "src"
+            | "lib"
+            | "bin"
+            | "cmd"
+            | "pkg"
+            | "app"
+            | "api"
+            | "doc"
+            | "docs"
+            | "test"
+            | "tests"
+            | "bench"
+            | "scripts"
+            | "config"
+            | "configs"
+            | "crates"
+            | "packages"
+            | "modules"
+            | "internal"
+            | "examples"
+            | "proto"
+            | "schemas"
+    )
 }
 
 fn looks_like_direct_file_question(q: &str) -> bool {
@@ -997,21 +1144,6 @@ fn looks_like_architecture_question(q: &str) -> bool {
         "highest-value",
         "structure",
         "where does this codebase",
-    ]
-    .iter()
-    .any(|needle| q.contains(needle))
-}
-
-fn looks_like_doc_question(q: &str) -> bool {
-    let q = q.to_ascii_lowercase();
-    [
-        "doc",
-        "docs",
-        "readme",
-        "according",
-        "guide",
-        "explain",
-        "how does",
     ]
     .iter()
     .any(|needle| q.contains(needle))
@@ -1094,9 +1226,17 @@ fn ask_handler(db: &EmbeddedDatabase, args: &JsonValue) -> Result<JsonValue, Str
         (route, routed_args, result)
     } else if looks_like_architecture_question(question) {
         let routed_args = json!({
-            "detail": "minimal",
+            "detail": "file_index",
             "limit": 20,
-            "fields": ["repo", "total_files", "readmes", "sample_paths"],
+            "fields": [
+                "path",
+                "pagerank",
+                "top_symbols",
+                "repo",
+                "total_files",
+                "readmes",
+                "sample_paths"
+            ],
             "budget_tokens": budget,
         });
         let result = repo_summary_handler(db, &routed_args)?;
@@ -1109,9 +1249,7 @@ fn ask_handler(db: &EmbeddedDatabase, args: &JsonValue) -> Result<JsonValue, Str
             "budget_tokens": budget,
         });
         let result = symbol_card_handler(db, &routed_args)?;
-        if result.get("status").and_then(|v| v.as_str()) == Some("not_found")
-            && looks_like_doc_question(question)
-        {
+        if result.get("status").and_then(|v| v.as_str()) == Some("not_found") {
             let fallback_args = json!({
                 "query": question,
                 "max_sections": 8,
@@ -1897,40 +2035,47 @@ fn outline_first_handler(db: &EmbeddedDatabase, args: &JsonValue) -> Result<Json
     let query = arg_str(args, "query")?;
     let max_sections = arg_int(args, "max_sections", 20).clamp(1, 100) as usize;
 
-    let opts = GraphRagOptions {
-        seed_text: query.to_string(),
-        seed_kinds: vec!["DocSection".to_string()],
-        hops: 0,
-        edge_kinds: Vec::new(),
-        direction: Direction::Both,
-        limit: max_sections,
-    };
-    let hits = db
-        .graph_rag_search(&opts)
-        .map_err(|e| format!("graph_rag_search failed: {e}"))?;
+    let sections: Vec<JsonValue> = if !table_exists(db, "_hdb_graph_nodes") {
+        Vec::new()
+    } else {
+        let opts = GraphRagOptions {
+            seed_text: query.to_string(),
+            seed_kinds: vec!["DocSection".to_string()],
+            hops: 0,
+            edge_kinds: Vec::new(),
+            direction: Direction::Both,
+            limit: max_sections,
+        };
+        let hits = db
+            .graph_rag_search(&opts)
+            .map_err(|e| format!("graph_rag_search failed: {e}"))?;
 
-    let sections: Vec<JsonValue> = hits
-        .into_iter()
-        .map(|h| {
-            // First-line summary from `text` (truncate at first newline,
-            // cap 200 chars). Keeps payload tiny — agents drill with
-            // helios_doc_drill when they want the body.
-            let summary = h
-                .text
-                .as_deref()
-                .map(|t| {
-                    let head = t.split('\n').next().unwrap_or("");
-                    head.chars().take(200).collect::<String>()
+        if !hits.is_empty() {
+            hits.into_iter()
+                .map(|h| {
+                    // First-line summary from `text` (truncate at first newline,
+                    // cap 200 chars). Keeps payload tiny — agents drill with
+                    // helios_doc_drill when they want the body.
+                    let summary = h
+                        .text
+                        .as_deref()
+                        .map(|t| {
+                            let head = t.split('\n').next().unwrap_or("");
+                            head.chars().take(200).collect::<String>()
+                        })
+                        .unwrap_or_default();
+                    json!({
+                        "section_id": h.node_id,
+                        "title": h.title,
+                        "summary": summary,
+                        "source": h.source_ref,
+                    })
                 })
-                .unwrap_or_default();
-            json!({
-                "section_id": h.node_id,
-                "title": h.title,
-                "summary": summary,
-                "source": h.source_ref,
-            })
-        })
-        .collect();
+                .collect()
+        } else {
+            outline_first_keyword_fallback(db, query, max_sections)?
+        }
+    };
 
     let evidence = sections
         .iter()
@@ -1949,13 +2094,89 @@ fn outline_first_handler(db: &EmbeddedDatabase, args: &JsonValue) -> Result<Json
         "outline_first",
         format!(
             "Returned {} matching documentation sections without full chunk bodies.",
-            evidence.len()
+            sections.len()
         ),
         evidence,
         args,
         1200,
         Vec::new(),
     ))
+}
+
+fn outline_first_keyword_fallback(
+    db: &EmbeddedDatabase,
+    query: &str,
+    max_sections: usize,
+) -> Result<Vec<JsonValue>, String> {
+    let mut terms: Vec<String> = lookup_terms(query)
+        .into_iter()
+        .map(|t| t.to_ascii_lowercase())
+        .collect();
+    if terms.is_empty() {
+        terms = query
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-')
+            .filter(|s| s.len() >= 2 && !is_question_or_english_stopword(s))
+            .map(|s| s.to_ascii_lowercase())
+            .collect();
+    }
+    if terms.is_empty() {
+        return Ok(Vec::new());
+    }
+    let rows = db
+        .query(
+            "SELECT node_id, title, text, source_ref FROM _hdb_graph_nodes WHERE node_kind = 'DocSection'",
+            &[],
+        )
+        .map_err(|e| format!("outline_first fallback query failed: {e}"))?;
+    let mut scored: Vec<(usize, usize, i64, String, String, String)> = Vec::new();
+    for row in &rows {
+        let Some(node_id) = tuple_int(row, 0) else {
+            continue;
+        };
+        let title = tuple_str(row, 1);
+        let text = tuple_str(row, 2);
+        let source = tuple_str(row, 3);
+        let title_lc = title.to_ascii_lowercase();
+        let text_lc = text.to_ascii_lowercase();
+        let mut title_hits = 0usize;
+        let mut body_hits = 0usize;
+        for term in &terms {
+            if title_lc.contains(term.as_str()) {
+                title_hits += 1;
+            } else if text_lc.contains(term.as_str()) {
+                body_hits += 1;
+            }
+        }
+        let score = title_hits * 3 + body_hits;
+        if score == 0 {
+            continue;
+        }
+        let summary = text
+            .split('\n')
+            .next()
+            .unwrap_or("")
+            .chars()
+            .take(200)
+            .collect::<String>();
+        scored.push((score, title_hits, node_id, title, summary, source));
+    }
+    scored.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| a.2.cmp(&b.2))
+    });
+    scored.truncate(max_sections);
+    Ok(scored
+        .into_iter()
+        .map(|(_, _, node_id, title, summary, source)| {
+            json!({
+                "section_id": node_id,
+                "title": title,
+                "summary": summary,
+                "source": source,
+            })
+        })
+        .collect())
 }
 
 fn doc_drill_handler(db: &EmbeddedDatabase, args: &JsonValue) -> Result<JsonValue, String> {
@@ -2057,15 +2278,377 @@ fn doc_drill_handler(db: &EmbeddedDatabase, args: &JsonValue) -> Result<JsonValu
 // ---------------------------------------------------------------------------
 
 #[cfg(feature = "wrappers-semantic")]
-fn semantic_filter_handler(_db: &EmbeddedDatabase, _args: &JsonValue) -> Result<JsonValue, String> {
-    // Placeholder until the engine's `vector-persist` feature publishes
-    // the stable `PersistentVectorIndex::open(db, "code_symbols")`
-    // path. Adoption tracked in NANO_PERSISTENT_PQ_HNSW_ADOPTION.md.
-    Err(
-        "helios_semantic_filter: not yet wired — pending engine release of \
-         `vector-persist` on crates.io. Track via NANO_PERSISTENT_PQ_HNSW_ADOPTION.md."
-            .to_string(),
-    )
+#[derive(Clone)]
+struct SemanticSymbolMeta {
+    name: String,
+    qualified: String,
+    kind: String,
+    lang: String,
+    path: String,
+    line_start: i64,
+    signature: String,
+}
+
+#[cfg(all(feature = "wrappers-semantic", feature = "code-embed"))]
+fn cached_fast_embedder() -> Result<&'static heliosdb_nano::code_graph::embed::FastEmbedder, String>
+{
+    use heliosdb_nano::code_graph::embed::FastEmbedder;
+    static EMBEDDER: std::sync::OnceLock<Result<FastEmbedder, String>> = std::sync::OnceLock::new();
+    let res = EMBEDDER
+        .get_or_init(|| FastEmbedder::try_default().map_err(|e| format!("fastembed init: {e}")));
+    match res {
+        Ok(embedder) => Ok(embedder),
+        Err(err) => Err(err.clone()),
+    }
+}
+
+#[cfg(all(feature = "wrappers-semantic", feature = "code-embed"))]
+fn lookup_symbol_card_docs(db: &EmbeddedDatabase, qualified: &str) -> (String, String) {
+    if !table_exists(db, "_hdb_plugin_symbol_cards") {
+        return (String::new(), String::new());
+    }
+    let qual = heliosdb_nano::Value::String(qualified.to_string());
+    let rows = db
+        .query_params(
+            "SELECT doc1l, llm_summary FROM _hdb_plugin_symbol_cards WHERE qualified = $1",
+            std::slice::from_ref(&qual),
+        )
+        .or_else(|_| {
+            db.query_params(
+                "SELECT doc1l FROM _hdb_plugin_symbol_cards WHERE qualified = $1",
+                &[qual],
+            )
+        });
+    if let Ok(rs) = rows {
+        if let Some(r) = rs.first() {
+            return (tuple_str(r, 0), tuple_str(r, 1));
+        }
+    }
+    (String::new(), String::new())
+}
+
+#[cfg(feature = "wrappers-semantic")]
+fn compile_path_glob_matcher(raw: &str) -> Option<globset::GlobMatcher> {
+    let pat = if raw.contains('%') {
+        raw.replace('%', "*")
+    } else if raw.contains('*') || raw.contains('?') {
+        raw.to_string()
+    } else {
+        format!("*{raw}*")
+    };
+    globset::Glob::new(&pat).ok().map(|g| g.compile_matcher())
+}
+
+#[cfg(feature = "wrappers-semantic")]
+fn load_filtered_symbols(
+    db: &EmbeddedDatabase,
+    where_lang: Option<&str>,
+    where_kind: Option<&str>,
+    where_path_glob: Option<&str>,
+) -> Result<std::collections::HashMap<u64, SemanticSymbolMeta>, String> {
+    let mut files: std::collections::HashMap<i64, (String, String)> =
+        std::collections::HashMap::new();
+    let file_rows = db
+        .query("SELECT node_id, path, lang FROM _hdb_code_files", &[])
+        .map_err(|e| format!("load _hdb_code_files failed: {e}"))?;
+    for row in &file_rows {
+        let Some(fid) = tuple_int(row, 0) else {
+            continue;
+        };
+        files.insert(fid, (tuple_str(row, 1), tuple_str(row, 2)));
+    }
+
+    let matcher = where_path_glob.and_then(compile_path_glob_matcher);
+    let sym_rows = db
+        .query(
+            "SELECT node_id, file_id, name, qualified, kind, signature, line_start \
+             FROM _hdb_code_symbols",
+            &[],
+        )
+        .map_err(|e| format!("load _hdb_code_symbols failed: {e}"))?;
+
+    let mut allowed = std::collections::HashMap::new();
+    for row in &sym_rows {
+        let Some(sid_i64) = tuple_int(row, 0).filter(|&v| v >= 0) else {
+            continue;
+        };
+        let Some(fid) = tuple_int(row, 1) else {
+            continue;
+        };
+        let Some((path, lang)) = files.get(&fid) else {
+            continue;
+        };
+        if let Some(wl) = where_lang {
+            if !lang.eq_ignore_ascii_case(wl) {
+                continue;
+            }
+        }
+        let kind = tuple_str(row, 4);
+        if let Some(wk) = where_kind {
+            if !kind.eq_ignore_ascii_case(wk) {
+                continue;
+            }
+        }
+        if let Some(m) = matcher.as_ref() {
+            if !m.is_match(path) {
+                continue;
+            }
+        } else if let Some(raw_glob) = where_path_glob {
+            if !path.contains(raw_glob) {
+                continue;
+            }
+        }
+        allowed.insert(
+            sid_i64 as u64,
+            SemanticSymbolMeta {
+                name: tuple_str(row, 2),
+                qualified: tuple_str(row, 3),
+                kind,
+                lang: lang.clone(),
+                path: path.clone(),
+                line_start: tuple_int(row, 6).unwrap_or(0),
+                signature: tuple_str(row, 5),
+            },
+        );
+    }
+    Ok(allowed)
+}
+
+#[cfg(feature = "wrappers-semantic")]
+fn semantic_filter_lexical_fallback(
+    db: &EmbeddedDatabase,
+    allowed: &std::collections::HashMap<u64, SemanticSymbolMeta>,
+    query: &str,
+    k: usize,
+) -> Vec<JsonValue> {
+    let mut terms: Vec<String> = lookup_terms(query)
+        .into_iter()
+        .map(|t| t.to_ascii_lowercase())
+        .collect();
+    if terms.is_empty() {
+        terms = query
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != ':')
+            .filter(|s| s.len() >= 2 && !is_question_or_english_stopword(s))
+            .map(|s| s.to_ascii_lowercase())
+            .collect();
+    }
+    if terms.is_empty() {
+        return Vec::new();
+    }
+
+    let mut card_docs: std::collections::HashMap<String, (String, String)> =
+        std::collections::HashMap::new();
+    if table_exists(db, "_hdb_plugin_symbol_cards") {
+        let rows = db
+            .query(
+                "SELECT qualified, doc1l, llm_summary FROM _hdb_plugin_symbol_cards",
+                &[],
+            )
+            .or_else(|_| db.query("SELECT qualified, doc1l FROM _hdb_plugin_symbol_cards", &[]));
+        if let Ok(rs) = rows {
+            for r in &rs {
+                let q = tuple_str(r, 0);
+                if !q.is_empty() {
+                    card_docs.insert(q, (tuple_str(r, 1), tuple_str(r, 2)));
+                }
+            }
+        }
+    }
+
+    let mut scored: Vec<(usize, &SemanticSymbolMeta, String, String)> = Vec::new();
+    for meta in allowed.values() {
+        let qual_lc = meta.qualified.to_ascii_lowercase();
+        let name_lc = meta.name.to_ascii_lowercase();
+        let sig_lc = meta.signature.to_ascii_lowercase();
+        let path_lc = meta.path.to_ascii_lowercase();
+        let (doc1l, llm_summary) = card_docs.get(&meta.qualified).cloned().unwrap_or_default();
+        let doc_lc = doc1l.to_ascii_lowercase();
+        let llm_lc = llm_summary.to_ascii_lowercase();
+        let mut score = 0usize;
+        for term in &terms {
+            if name_lc == *term || qual_lc == *term {
+                score += 6;
+            } else if qual_lc.contains(term.as_str()) {
+                score += 4;
+            }
+            if sig_lc.contains(term.as_str()) {
+                score += 2;
+            }
+            if doc_lc.contains(term.as_str()) || llm_lc.contains(term.as_str()) {
+                score += 2;
+            }
+            if path_lc.contains(term.as_str()) {
+                score += 1;
+            }
+        }
+        if score > 0 {
+            scored.push((score, meta, doc1l, llm_summary));
+        }
+    }
+    scored.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| a.1.qualified.len().cmp(&b.1.qualified.len()))
+            .then_with(|| a.1.qualified.cmp(&b.1.qualified))
+    });
+    scored.truncate(k);
+    scored
+        .into_iter()
+        .map(|(score, meta, doc1l, llm_summary)| {
+            json!({
+                "qualified": meta.qualified,
+                "name": meta.name,
+                "kind": meta.kind,
+                "lang": meta.lang,
+                "file": meta.path,
+                "line": meta.line_start,
+                "signature": meta.signature,
+                "doc1l": doc1l,
+                "llm_summary": llm_summary,
+                "score": score as f64,
+            })
+        })
+        .collect()
+}
+
+#[cfg(all(feature = "wrappers-semantic", feature = "code-embed"))]
+fn try_vector_semantic_filter(
+    db: &EmbeddedDatabase,
+    allowed: &std::collections::HashMap<u64, SemanticSymbolMeta>,
+    query: &str,
+    k: usize,
+) -> Option<(bool, Vec<JsonValue>)> {
+    use heliosdb_nano::code_graph::embed::Embedder;
+
+    let idx = crate::semantic_index::open_symbol_vector_index(db).ok()??;
+    let embedder = cached_fast_embedder().ok()?;
+    let qvec = embedder.embed(query).ok()??;
+    let ef = (k * 8).max(64);
+    let hits = match idx.search_filtered(&qvec, k, ef, |id| allowed.contains_key(&id)) {
+        Ok(h) => h,
+        Err(e) => {
+            tracing::debug!(
+                "persistent vector search_filtered failed; falling back to lexical: {e}"
+            );
+            return None;
+        }
+    };
+
+    let mut matches = Vec::with_capacity(hits.len());
+    for (sid, distance) in hits {
+        let Some(meta) = allowed.get(&sid) else {
+            continue;
+        };
+        let (doc1l, llm_summary) = lookup_symbol_card_docs(db, &meta.qualified);
+        let score = 1.0_f64 / (1.0_f64 + f64::from(distance).max(0.0));
+        matches.push(json!({
+            "qualified": meta.qualified,
+            "name": meta.name,
+            "kind": meta.kind,
+            "lang": meta.lang,
+            "file": meta.path,
+            "line": meta.line_start,
+            "signature": meta.signature,
+            "doc1l": doc1l,
+            "llm_summary": llm_summary,
+            "distance": distance,
+            "score": score,
+        }));
+    }
+    Some((idx.pq_active(), matches))
+}
+
+#[cfg(feature = "wrappers-semantic")]
+fn semantic_filter_handler(db: &EmbeddedDatabase, args: &JsonValue) -> Result<JsonValue, String> {
+    let query = arg_str(args, "query")?;
+    let k = arg_int(args, "k", 5).clamp(1, 50) as usize;
+    let where_lang = arg_str_opt(args, "where_lang")
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let where_kind = arg_str_opt(args, "where_kind")
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let where_path_glob = arg_str_opt(args, "where_path_glob")
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    if !table_exists(db, "_hdb_code_symbols") {
+        let payload = json!({
+            "status": "not_built",
+            "mode": "unavailable",
+            "query": query,
+            "count": 0,
+            "matches": [],
+            "message": "code-graph tables not yet built — run `heliosdb-codekb-mcp ingest --source <root>` first."
+        });
+        return Ok(attach_answer_card(
+            payload,
+            "semantic_filter",
+            "Code graph tables are not built yet; run ingest before semantic filtering.",
+            Vec::new(),
+            args,
+            1200,
+            Vec::new(),
+        ));
+    }
+
+    let allowed = load_filtered_symbols(db, where_lang, where_kind, where_path_glob)?;
+
+    #[cfg(feature = "code-embed")]
+    let vector_result = try_vector_semantic_filter(db, &allowed, query, k);
+    #[cfg(not(feature = "code-embed"))]
+    let vector_result: Option<(bool, Vec<JsonValue>)> = None;
+
+    let (mode, pq_active, matches) = match vector_result {
+        Some((pq, vec_matches)) => ("vector_persistent", Some(pq), vec_matches),
+        None => (
+            "lexical_fallback",
+            None,
+            semantic_filter_lexical_fallback(db, &allowed, query, k),
+        ),
+    };
+
+    let evidence = matches
+        .iter()
+        .take(8)
+        .filter_map(|m| {
+            Some(json!({
+                "qualified": m.get("qualified")?.clone(),
+                "file": m.get("file").cloned().unwrap_or(JsonValue::Null),
+                "line": m.get("line").cloned().unwrap_or(JsonValue::Null),
+            }))
+        })
+        .collect::<Vec<_>>();
+
+    let mut payload = json!({
+        "query": query,
+        "mode": mode,
+        "count": matches.len(),
+        "matches": matches,
+        "filters": {
+            "lang": where_lang,
+            "kind": where_kind,
+            "path_glob": where_path_glob,
+        }
+    });
+    if let Some(pq) = pq_active {
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert("pq_active".to_string(), JsonValue::Bool(pq));
+        }
+    }
+
+    let summary = format!(
+        "Matched {} symbol(s) for `{query}` via {mode}.",
+        payload["count"].as_u64().unwrap_or(0)
+    );
+    Ok(attach_answer_card(
+        payload,
+        "semantic_filter",
+        summary,
+        evidence,
+        args,
+        1200,
+        Vec::new(),
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -2184,11 +2767,11 @@ fn symbol_card_handler(db: &EmbeddedDatabase, args: &JsonValue) -> Result<JsonVa
     let max_callers = arg_int(args, "max_callers", 5).clamp(0, 50) as usize;
     let max_callees = arg_int(args, "max_callees", 5).clamp(0, 50) as usize;
 
-    // `lsp_definition` matches on bare `name`; accept either bare or
-    // `Type::method` shapes by taking the last `::` segment.
+    // `lsp_definition` matches on bare `name`; split on `::` or `.` so
+    // Rust (`Type::method`) and Python/JS/Go (`mod.func`) both resolve.
     let bare = qualified
-        .rsplit("::")
-        .next()
+        .rsplit([':', '.'])
+        .find(|s| !s.is_empty())
         .unwrap_or(qualified)
         .to_string();
     let hint = DefinitionHint::default();
@@ -2215,7 +2798,28 @@ fn symbol_card_handler(db: &EmbeddedDatabase, args: &JsonValue) -> Result<JsonVa
             ));
         }
     };
-    let Some(def) = defs.into_iter().next() else {
+    let q_lower = qualified.to_ascii_lowercase();
+    let suffix_colon = format!("::{qualified}");
+    let suffix_dot = format!(".{qualified}");
+    let Some(def) = defs.into_iter().min_by_key(|d| {
+        let tier: u8 = if d.qualified == qualified {
+            0
+        } else if d.qualified.ends_with(&suffix_colon)
+            || d.qualified.ends_with(&suffix_dot)
+            || (!d.qualified.is_empty()
+                && (qualified.ends_with(&format!("::{}", d.qualified))
+                    || qualified.ends_with(&format!(".{}", d.qualified))))
+        {
+            1
+        } else if d.qualified.to_ascii_lowercase().contains(&q_lower)
+            || d.path.to_ascii_lowercase().contains(&q_lower)
+        {
+            2
+        } else {
+            3
+        };
+        (tier, d.qualified.len(), d.path.clone(), d.line)
+    }) else {
         let payload = json!({
             "status": "not_found",
             "query": qualified,
@@ -2281,13 +2885,24 @@ fn symbol_card_handler(db: &EmbeddedDatabase, args: &JsonValue) -> Result<JsonVa
 
     let mut callers: Vec<JsonValue> = Vec::new();
     if max_callers > 0 {
-        if let Ok(refs) = db.lsp_references(def.symbol_id) {
-            for r in refs.into_iter().take(max_callers) {
+        if let Ok(rows) = db.lsp_call_hierarchy(def.symbol_id, CallDirection::Incoming, 1) {
+            for r in rows.into_iter().take(max_callers) {
                 callers.push(json!({
+                    "qualified": r.qualified,
                     "path": r.path,
                     "line": r.line,
-                    "caller_symbol_id": r.caller_symbol_id,
                 }));
+            }
+        }
+        if callers.is_empty() {
+            if let Ok(refs) = db.lsp_references(def.symbol_id) {
+                for r in refs.into_iter().take(max_callers) {
+                    callers.push(json!({
+                        "path": r.path,
+                        "line": r.line,
+                        "caller_symbol_id": r.caller_symbol_id,
+                    }));
+                }
             }
         }
     }

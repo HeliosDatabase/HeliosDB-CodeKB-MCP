@@ -8,3 +8,5 @@ Cargo.lock.bak
 .heliosdb_history
 CLAUDE.md
 HANDOFF.md
+__pycache__/
+*.pyc

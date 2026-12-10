@@ -32,21 +32,21 @@
 //! adds an opt-in `--with-llm-distill` flag that calls a local model
 //! for a 1-sentence purpose summary; see plan docs.
 
-use std::collections::HashMap;
-use std::io::{BufRead, BufReader, BufWriter, Write};
+use std::collections::{HashMap, HashSet};
 
 use anyhow::{Context, Result};
 use heliosdb_nano::{EmbeddedDatabase, Value};
 
-// Bulk-write tuning, mirroring `crate::linker`'s constants. Picked so
-// that a single statement fits in ~40 KB of SQL text (well under any
-// reasonable parser limit) and a single batch commits ~25 K rows
-// (fits in the engine's default WAL flush window without stalling).
-const ROWS_PER_INSERT_STMT: usize = 500;
-const STMTS_PER_BATCH: usize = 50;
+// Bulk-write tuning for parameterized multi-row upserts.
+// 200 rows × 4 cols = 800 `$i` placeholders per statement (so full chunks
+// share one SQL string and hit Nano's parameterized plan cache cleanly),
+// wrapped in explicit BEGIN/COMMIT batches of 2,000 rows.
+const UPSERT_ROWS_PER_STMT: usize = 200;
+const DELETE_KEYS_PER_STMT: usize = 200;
+const TX_ROWS_PER_COMMIT: usize = 2_000;
 // Hard cap on per-row text fields. Distill cards are advisory; we'd
-// rather drop a few KB of a giant function signature than blow up
-// the SQL text size.
+// rather trim an oversized signature on a UTF-8 char boundary than
+// bloat stored card rows.
 const MAX_FIELD_BYTES: usize = 4096;
 
 #[derive(Debug, Default, Clone)]
@@ -196,9 +196,10 @@ pub fn build_symbol_cards(db: &EmbeddedDatabase) -> Result<DistillStats> {
     // `_hdb_code_symbols.qualified` is NOT unique (a struct + an impl
     // method can share a qualified prefix in some grammars; impls with
     // the same name appear once per inherent block). Dedup last-wins
-    // via a HashMap before emitting INSERTs so the PK constraint on
-    // `_hdb_plugin_symbol_cards.qualified` doesn't fire.
+    // via a HashMap before emitting upserts so multi-row ON CONFLICT
+    // never sees duplicate keys within the same VALUES list.
     let mut staged: HashMap<String, (String, String, String)> = HashMap::new();
+    let mut live_keys: HashSet<String> = HashSet::with_capacity(sym_rows.len());
     for row in &sym_rows {
         let _node_id = tuple_int(row, 0);
         let file_id = match tuple_int(row, 1) {
@@ -211,255 +212,298 @@ pub fn build_symbol_cards(db: &EmbeddedDatabase) -> Result<DistillStats> {
         if qualified.is_empty() {
             continue;
         }
-        let path = match file_path.get(&file_id) {
-            Some(p) => p.clone(),
-            None => continue,
+        let Some(path) = file_path.get(&file_id) else {
+            continue;
         };
+        live_keys.insert(qualified.clone());
         let doc1l = file_lines
-            .get(&path)
+            .get(path)
             .map(|lines| extract_doc1l(lines, line_start))
             .unwrap_or_default();
         let hash = blake_hex(&format!("{signature}\n{doc1l}"));
-        if existing
-            .get(&qualified)
-            .map(|h| h == &hash)
-            .unwrap_or(false)
-        {
+        if existing.get(&qualified).is_some_and(|h| h == &hash) {
             stats.symbols_unchanged += 1;
             continue;
         }
         staged.insert(qualified, (cap(signature), cap(doc1l), hash));
     }
 
-    if staged.is_empty() {
+    // Drop large source/symbol maps before writing distilled cards.
+    drop(file_lines);
+    drop(file_path);
+    drop(file_rows);
+    drop(sym_rows);
+
+    let stale_keys: Vec<String> = existing
+        .keys()
+        .filter(|k| !live_keys.contains(*k))
+        .cloned()
+        .collect();
+    drop(existing);
+    drop(live_keys);
+
+    if staged.is_empty() && stale_keys.is_empty() {
         return Ok(stats);
     }
 
-    // Always DELETE the keys we're about to INSERT — covers the case
-    // where `existing` was loaded as empty (engine query glitch on a
-    // mid-session created table) while the table is in fact populated.
-    // Cheaper than the PK conflict that would otherwise abort the batch.
-    let to_delete: Vec<String> = staged.keys().cloned().collect();
-    let to_write: Vec<(String, String, String, String)> = staged
+    let rows: Vec<Vec<Value>> = staged
         .into_iter()
-        .map(|(q, (s, d, h))| (q, s, d, h))
+        .map(|(q, (s, d, h))| {
+            vec![
+                Value::String(q),
+                Value::String(s),
+                Value::String(d),
+                Value::String(h),
+            ]
+        })
         .collect();
+    stats.symbols_written = rows.len();
+
     bulk_upsert(
         db,
         SYMBOL_CARDS_TABLE,
         "qualified",
         &["qualified", "signature", "doc1l", "content_hash"],
-        &to_delete,
-        to_write
-            .iter()
-            .map(|(q, s, d, h)| {
-                vec![
-                    (q.as_str(), false),
-                    (s.as_str(), false),
-                    (d.as_str(), false),
-                    (h.as_str(), false),
-                ]
-            })
-            .collect::<Vec<_>>()
-            .as_slice(),
+        &stale_keys,
+        &rows,
     )?;
-    stats.symbols_written = to_write.len();
     Ok(stats)
 }
 
-/// Bulk DELETE (by key column) + INSERT (one row per statement) via
-/// `execute_batch` under `SET bulk_load_mode = true`. Same pattern as
-/// `crate::linker::link_mentions_bulk`. `key_col` is the PK column we
-/// DELETE on for changed rows; `cols` is the column list for the
-/// INSERT (`key_col` must be the first entry). Each entry in `rows`
-/// is a slice of (value, is_numeric) — when `is_numeric` we emit the
-/// value unquoted, otherwise `sql_lit`-escaped.
+/// RAII guard restoring bulk-load and FK-validation session toggles even
+/// on early error returns.
+struct BulkLoadGuard<'a> {
+    db: &'a EmbeddedDatabase,
+    bulk_enabled: bool,
+    fk_disabled: bool,
+}
+
+impl<'a> BulkLoadGuard<'a> {
+    fn enter(db: &'a EmbeddedDatabase) -> Self {
+        let bulk_enabled = db.execute("SET bulk_load_mode = true").is_ok();
+        let fk_disabled = db.execute("SET helios.fk_validation = 'off'").is_ok();
+        Self {
+            db,
+            bulk_enabled,
+            fk_disabled,
+        }
+    }
+}
+
+impl Drop for BulkLoadGuard<'_> {
+    fn drop(&mut self) {
+        if self.fk_disabled {
+            let _ = self.db.execute("RESET helios.fk_validation");
+        }
+        if self.bulk_enabled {
+            let _ = self.db.execute("SET bulk_load_mode = false");
+        }
+    }
+}
+
+fn build_delete_in_sql(table: &str, key_col: &str, count: usize) -> String {
+    let mut sql = format!("DELETE FROM {table} WHERE {key_col} IN (");
+    for i in 0..count {
+        if i > 0 {
+            sql.push(',');
+        }
+        sql.push('$');
+        sql.push_str(&(i + 1).to_string());
+    }
+    sql.push(')');
+    sql
+}
+
+fn build_multi_upsert_sql(table: &str, key_col: &str, cols: &[&str], n_rows: usize) -> String {
+    let ncols = cols.len();
+    let mut sql = format!("INSERT INTO {table} ({}) VALUES ", cols.join(", "));
+    let mut idx = 1usize;
+    for r in 0..n_rows {
+        if r > 0 {
+            sql.push_str(", ");
+        }
+        sql.push('(');
+        for c in 0..ncols {
+            if c > 0 {
+                sql.push_str(", ");
+            }
+            sql.push('$');
+            sql.push_str(&idx.to_string());
+            idx += 1;
+        }
+        sql.push(')');
+    }
+    let updates: Vec<String> = cols
+        .iter()
+        .filter(|&&c| c != key_col)
+        .map(|&c| format!("{c} = EXCLUDED.{c}"))
+        .collect();
+    if updates.is_empty() {
+        sql.push_str(" ON CONFLICT DO NOTHING");
+    } else {
+        sql.push_str(" ON CONFLICT DO UPDATE SET ");
+        sql.push_str(&updates.join(", "));
+    }
+    sql
+}
+
+/// Prune stale rows by key and upsert surviving rows using parameterized
+/// multi-row `INSERT ... ON CONFLICT DO UPDATE` (preserving full UTF-8 and
+/// multi-line signatures/docstrings), wrapped in explicit transactions under
+/// `SET bulk_load_mode = true` and `SET helios.fk_validation = 'off'`.
 fn bulk_upsert(
     db: &EmbeddedDatabase,
     table: &str,
     key_col: &str,
     cols: &[&str],
     delete_keys: &[String],
-    rows: &[Vec<(&str, bool)>],
+    rows: &[Vec<Value>],
 ) -> Result<()> {
     if rows.is_empty() && delete_keys.is_empty() {
         return Ok(());
     }
-    let tmp = tempfile::NamedTempFile::new().context("create distill tempfile")?;
-    let mut writer = BufWriter::new(tmp.reopen().context("reopen distill tempfile")?);
+    let _guard = BulkLoadGuard::enter(db);
 
-    // Phase A: DELETEs in chunks of ROWS_PER_INSERT_STMT keys.
-    for chunk in delete_keys.chunks(ROWS_PER_INSERT_STMT) {
-        let mut stmt = format!("DELETE FROM {table} WHERE {key_col} IN (");
-        for (i, k) in chunk.iter().enumerate() {
-            if i > 0 {
-                stmt.push(',');
+    if !delete_keys.is_empty() {
+        let mut full_del_sql: Option<String> = None;
+        for tx_chunk in delete_keys.chunks(TX_ROWS_PER_COMMIT) {
+            let started = db.execute("BEGIN").is_ok();
+            let res: Result<()> = (|| {
+                for stmt_chunk in tx_chunk.chunks(DELETE_KEYS_PER_STMT) {
+                    let tail_sql;
+                    let sql = if stmt_chunk.len() == DELETE_KEYS_PER_STMT {
+                        full_del_sql.get_or_insert_with(|| {
+                            build_delete_in_sql(table, key_col, DELETE_KEYS_PER_STMT)
+                        })
+                    } else {
+                        tail_sql = build_delete_in_sql(table, key_col, stmt_chunk.len());
+                        &tail_sql
+                    };
+                    let params: Vec<Value> =
+                        stmt_chunk.iter().cloned().map(Value::String).collect();
+                    db.execute_params(sql, &params)
+                        .with_context(|| format!("prune stale keys from {table}"))?;
+                }
+                Ok(())
+            })();
+            match res {
+                Ok(()) => {
+                    if started {
+                        db.execute("COMMIT")
+                            .with_context(|| format!("commit distill prune for {table}"))?;
+                    }
+                }
+                Err(e) => {
+                    if started {
+                        let _ = db.execute("ROLLBACK");
+                    }
+                    return Err(e);
+                }
             }
-            stmt.push_str(&sql_lit(k));
         }
-        stmt.push(')');
-        writeln!(writer, "{stmt}").context("write delete stmt")?;
     }
 
-    // Phase B: one INSERT statement per row. The engine's `execute`
-    // / `execute_batch` paths return "Operator not yet implemented:
-    // Insert with values: [[…], […]]" when more than one VALUES
-    // tuple is supplied for a user-defined table — the linker only
-    // gets away with multi-row INSERTs into `_hdb_graph_edges` (an
-    // engine-managed table). Single-row INSERTs are fine. Batching
-    // 50 statements per execute_batch still amortises ~all of the
-    // per-call cost.
-    let cols_csv = cols.join(", ");
-    for row in rows {
-        let mut stmt = format!("INSERT INTO {table} ({cols_csv}) VALUES (");
-        for (j, (v, is_numeric)) in row.iter().enumerate() {
-            if j > 0 {
-                stmt.push(',');
+    if !rows.is_empty() {
+        let ncols = cols.len();
+        let mut full_upsert_sql: Option<String> = None;
+        for tx_chunk in rows.chunks(TX_ROWS_PER_COMMIT) {
+            let started = db.execute("BEGIN").is_ok();
+            let res: Result<()> = (|| {
+                for stmt_chunk in tx_chunk.chunks(UPSERT_ROWS_PER_STMT) {
+                    let tail_sql;
+                    let sql = if stmt_chunk.len() == UPSERT_ROWS_PER_STMT {
+                        full_upsert_sql.get_or_insert_with(|| {
+                            build_multi_upsert_sql(table, key_col, cols, UPSERT_ROWS_PER_STMT)
+                        })
+                    } else {
+                        tail_sql = build_multi_upsert_sql(table, key_col, cols, stmt_chunk.len());
+                        &tail_sql
+                    };
+                    let mut params = Vec::with_capacity(stmt_chunk.len() * ncols);
+                    for row in stmt_chunk {
+                        params.extend(row.iter().cloned());
+                    }
+                    db.execute_params(sql, &params).with_context(|| {
+                        format!(
+                            "parameterized multi-row upsert ({} rows) into {table}",
+                            stmt_chunk.len()
+                        )
+                    })?;
+                }
+                Ok(())
+            })();
+            match res {
+                Ok(()) => {
+                    if started {
+                        db.execute("COMMIT")
+                            .with_context(|| format!("commit distill batch for {table}"))?;
+                    }
+                }
+                Err(e) => {
+                    if started {
+                        let _ = db.execute("ROLLBACK");
+                    }
+                    return Err(e);
+                }
             }
-            if *is_numeric {
-                stmt.push_str(v);
-            } else {
-                stmt.push_str(&sql_lit(v));
-            }
         }
-        stmt.push(')');
-        writeln!(writer, "{stmt}").context("write insert stmt")?;
     }
-    writer.flush().context("flush distill tempfile")?;
-    drop(writer);
 
-    // Apply pass — best-effort SET bulk_load_mode, then batched
-    // execute_batch. Older engine versions don't recognise the
-    // setting; we still proceed in either case.
-    let bulk_enabled = db.execute("SET bulk_load_mode = true").is_ok();
-    let result = apply_from_tempfile(db, tmp.path());
-    if bulk_enabled {
-        let _ = db.execute("SET bulk_load_mode = false");
-    }
-    result
-}
-
-fn apply_from_tempfile(db: &EmbeddedDatabase, path: &std::path::Path) -> Result<()> {
-    let file = std::fs::File::open(path)
-        .with_context(|| format!("re-open distill tempfile {}", path.display()))?;
-    let reader = BufReader::new(file);
-    let mut batch: Vec<String> = Vec::with_capacity(STMTS_PER_BATCH);
-    for line in reader.lines() {
-        let stmt = line.context("read distill tempfile line")?;
-        if stmt.is_empty() {
-            continue;
-        }
-        batch.push(stmt);
-        if batch.len() >= STMTS_PER_BATCH {
-            flush_batch(db, &batch)?;
-            batch.clear();
-        }
-    }
-    flush_batch(db, &batch)?;
     Ok(())
 }
 
-fn flush_batch(db: &EmbeddedDatabase, batch: &[String]) -> Result<()> {
-    if batch.is_empty() {
-        return Ok(());
-    }
-    let refs: Vec<&str> = batch.iter().map(String::as_str).collect();
-    if let Err(e) = db.execute_batch(&refs) {
-        // Best-effort: dump the failing batch to /tmp so the error
-        // chain points at the exact statement. Helps debug parser
-        // errors on long string IN-lists / multibyte literals.
-        let dump = format!("/tmp/distill-failing-batch-{}.sql", std::process::id());
-        let _ = std::fs::write(&dump, batch.join("\n"));
-        anyhow::bail!(
-            "execute_batch({} stmts) for distill bulk load: {e:#} (failing batch dumped to {dump})",
-            refs.len()
-        );
-    }
-    Ok(())
-}
-
-/// ASCII-sanitize multibyte chars in a text field. The engine's SQL
-/// parser miscounts column positions on multibyte literals (em-dash
-/// triggers `Unterminated string literal` reports + a related
-/// `with_context.rs:125` byte-boundary panic on the parameterized
-/// path). Replacing `—` with `-` etc. costs us nothing semantically;
-/// the cards are advisory text.
-fn sanitize(s: String) -> String {
-    if s.is_ascii() {
+/// Cap a text field at MAX_FIELD_BYTES on a UTF-8 char boundary without
+/// mangling multibyte characters.
+fn cap(s: String) -> String {
+    if s.len() <= MAX_FIELD_BYTES {
         return s;
     }
-    s.chars()
-        .map(|c| if c.is_ascii() { c } else { ascii_fallback(c) })
-        .collect()
-}
-
-/// Cap a text field at MAX_FIELD_BYTES on a char boundary AND
-/// ASCII-sanitize. Used for fields whose worst-case size is
-/// unbounded (signatures, doc1ls). Sequencing matters: sanitize
-/// FIRST (replaces each multibyte char with 1 ASCII byte), THEN cap
-/// — otherwise capping a mid-emoji byte position panics.
-fn cap(s: String) -> String {
-    let sanitized = sanitize(s);
-    if sanitized.len() <= MAX_FIELD_BYTES {
-        return sanitized;
+    let mut end = MAX_FIELD_BYTES;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
     }
-    sanitized[..MAX_FIELD_BYTES].to_string()
-}
-
-/// Best-effort one-char substitutes for the multibyte chars most
-/// commonly seen in doc headings and code comments. Everything else
-/// collapses to `?` — the card just loses a glyph, the structure is
-/// preserved.
-fn ascii_fallback(c: char) -> char {
-    match c {
-        '\u{2013}' | '\u{2014}' => '-',  // en-dash, em-dash
-        '\u{2018}' | '\u{2019}' => '\'', // smart single quotes
-        '\u{201C}' | '\u{201D}' => '"',  // smart double quotes
-        '\u{2026}' => '.',               // ellipsis
-        '\u{00A0}' => ' ',               // nbsp
-        '\u{2192}' | '\u{2190}' => '-',  // arrows
-        '\u{2713}' | '\u{2705}' => '+',  // checkmark
-        '\u{2717}' | '\u{274C}' => 'x',  // x-mark
-        _ => '?',
-    }
+    s[..end].to_string()
 }
 
 /// Pull up to 120 chars of the leading comment line(s) directly above
 /// `line_start`. Recognises `///`, `//`, `#`, and `"""` prefixes —
-/// covers Rust, Go, TypeScript, Python, shell, and most config syntax.
+/// covers Rust, Go, TypeScript, Python, shell, and most config syntax,
+/// skipping blank lines and attribute/decorator lines (`#[`, `#![`, `@`).
 ///
 /// `line_start` is 1-indexed (matches `_hdb_code_symbols.line_start`).
 fn extract_doc1l(lines: &[String], line_start: usize) -> String {
-    if line_start == 0 || line_start > lines.len() {
+    if line_start <= 1 || line_start > lines.len() {
         return String::new();
     }
-    // `line_start` is 1-indexed; the symbol's own line is at
-    // `lines[line_start - 1]`. The comment we want is the one
-    // immediately above.
-    let mut idx = line_start.saturating_sub(2);
-    // Walk backwards until we find a comment-prefixed line or a
-    // non-comment line. Take only the *first* comment line above
-    // (closest to the symbol).
-    while idx > 0 && lines[idx].trim().is_empty() {
-        idx -= 1;
-    }
-    if idx >= lines.len() {
-        return String::new();
+    let mut idx = line_start - 2;
+    loop {
+        let trimmed = lines[idx].trim();
+        if trimmed.is_empty()
+            || trimmed.starts_with("#[")
+            || trimmed.starts_with("#![")
+            || trimmed.starts_with('@')
+        {
+            if idx == 0 {
+                return String::new();
+            }
+            idx -= 1;
+            continue;
+        }
+        break;
     }
     let candidate = lines[idx].trim();
     let body = if let Some(rest) = candidate.strip_prefix("///") {
         rest.trim()
     } else if let Some(rest) = candidate.strip_prefix("//") {
         rest.trim()
-    } else if let Some(rest) = candidate.strip_prefix("#") {
+    } else if let Some(rest) = candidate.strip_prefix('#') {
         rest.trim()
     } else if let Some(rest) = candidate.strip_prefix("\"\"\"") {
         rest.trim_end_matches("\"\"\"").trim()
     } else {
         return String::new();
     };
-    let cap: String = body.chars().take(120).collect();
-    cap
+    body.chars().take(120).collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -492,7 +536,28 @@ pub fn build_repomap_cards(db: &EmbeddedDatabase) -> Result<DistillStats> {
             all_syms.push(sid);
         }
     }
+    let existing_paths: Vec<String> = db
+        .query(&format!("SELECT path FROM {REPOMAP_CARDS_TABLE}"), &[])
+        .ok()
+        .map(|rows| {
+            rows.iter()
+                .map(|r| tuple_str(r, 0))
+                .filter(|p| !p.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+
     if all_syms.is_empty() {
+        if !existing_paths.is_empty() {
+            bulk_upsert(
+                db,
+                REPOMAP_CARDS_TABLE,
+                "path",
+                &["path", "pagerank", "top_symbols"],
+                &existing_paths,
+                &[],
+            )?;
+        }
         return Ok(stats);
     }
 
@@ -569,8 +634,16 @@ pub fn build_repomap_cards(db: &EmbeddedDatabase) -> Result<DistillStats> {
         }
     }
 
-    // Build owned row strings so bulk_upsert's &str slice can borrow.
-    let mut rendered: Vec<(String, String, String)> = Vec::with_capacity(file_score.len());
+    // Build structured Value rows for parameterized multi-row upsert
+    // (preserves full UTF-8 and writes numeric pagerank directly).
+    let live_paths: HashSet<String> = file_score.keys().cloned().collect();
+    let stale_paths: Vec<String> = existing_paths
+        .into_iter()
+        .filter(|p| !live_paths.contains(p))
+        .collect();
+    drop(live_paths);
+
+    let mut rows: Vec<Vec<Value>> = Vec::with_capacity(file_score.len());
     for (path, score) in &file_score {
         let mut syms = file_syms.remove(path).unwrap_or_default();
         syms.sort_by(|a, b| {
@@ -601,38 +674,29 @@ pub fn build_repomap_cards(db: &EmbeddedDatabase) -> Result<DistillStats> {
                 })
                 .collect(),
         );
-        // Top-symbols JSON is bounded (top-10 × ~500 B) so we sanitize
-        // without capping — capping would shred the JSON structure.
-        rendered.push((
-            sanitize(path.clone()),
-            format!("{score}"),
-            sanitize(top_json.to_string()),
-        ));
+        rows.push(vec![
+            Value::String(path.clone()),
+            Value::Float8(*score),
+            Value::String(top_json.to_string()),
+        ]);
     }
 
-    if !rendered.is_empty() {
-        // For files we always replace — they're cheap and PageRank
-        // shifts every ingest. Mass-DELETE the whole set then INSERT.
-        let delete_keys: Vec<String> = rendered.iter().map(|(p, _, _)| p.clone()).collect();
-        let rows: Vec<Vec<(&str, bool)>> = rendered
-            .iter()
-            .map(|(p, s, j)| {
-                vec![
-                    (p.as_str(), false),
-                    (s.as_str(), true), // pagerank — emit unquoted (DOUBLE PRECISION column)
-                    (j.as_str(), false),
-                ]
-            })
-            .collect();
+    drop(sym_card);
+    drop(sym_doc);
+    drop(file_syms);
+    drop(file_score);
+    drop(ranks);
+
+    if !rows.is_empty() || !stale_paths.is_empty() {
+        stats.files_written = rows.len();
         bulk_upsert(
             db,
             REPOMAP_CARDS_TABLE,
             "path",
             &["path", "pagerank", "top_symbols"],
-            &delete_keys,
+            &stale_paths,
             &rows,
         )?;
-        stats.files_written = rendered.len();
     }
 
     Ok(stats)
@@ -726,10 +790,6 @@ fn tuple_int(row: &heliosdb_nano::Tuple, idx: usize) -> Option<i64> {
         Some(heliosdb_nano::Value::Int2(i)) => Some(*i as i64),
         _ => None,
     }
-}
-
-fn sql_lit(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "''"))
 }
 
 /// Hex-encoded short stable hash of the input. Uses a tiny FNV-1a
@@ -1290,6 +1350,8 @@ fn call_ollama(
         "model": model,
         "messages": [{"role": "user", "content": prompt}],
         "stream": false,
+        "temperature": 0.0,
+        "max_tokens": max_tokens,
         "options": { "temperature": 0.0, "num_predict": max_tokens },
     });
     let agent = if timeout_secs > 0 {
@@ -1424,9 +1486,90 @@ mod tests {
 
     #[test]
     fn extract_doc1l_out_of_bounds_returns_empty() {
-        let lines = vec!["fn f() {}".to_string()];
+        let lines = vec!["/// not above line 1".to_string(), "fn f() {}".to_string()];
         assert!(extract_doc1l(&lines, 0).is_empty());
+        assert!(extract_doc1l(&lines, 1).is_empty());
         assert!(extract_doc1l(&lines, 999).is_empty());
+    }
+
+    #[test]
+    fn extract_doc1l_skips_attributes_and_decorators() {
+        let lines = vec![
+            "/// Explains the helper.".to_string(),
+            "#[inline]".to_string(),
+            "#![allow(dead_code)]".to_string(),
+            "@decorator".to_string(),
+            "pub fn f() {}".to_string(),
+        ];
+        assert_eq!(extract_doc1l(&lines, 5), "Explains the helper.");
+    }
+
+    #[test]
+    fn cap_preserves_multibyte_on_char_boundary() {
+        let utf8 = format!("{}—ok", "é".repeat(3000));
+        let capped = cap(utf8);
+        assert!(capped.len() <= MAX_FIELD_BYTES);
+        assert!(capped.starts_with("é"));
+    }
+
+    #[test]
+    fn build_symbol_cards_preserves_multiline_and_utf8_signatures() {
+        let db = EmbeddedDatabase::new_in_memory().expect("in-memory db");
+        db.execute("CREATE TABLE src (path TEXT PRIMARY KEY, lang TEXT, content TEXT)")
+            .unwrap();
+        db.execute("CREATE TABLE _hdb_code_files (node_id BIGINT PRIMARY KEY, path TEXT)")
+            .unwrap();
+        db.execute(
+            "CREATE TABLE _hdb_code_symbols (\
+             node_id BIGINT PRIMARY KEY, \
+             file_id BIGINT, \
+             qualified TEXT, \
+             signature TEXT, \
+             line_start INT4)",
+        )
+        .unwrap();
+
+        let src_content =
+            "/// Stores values — supports 存储 🚀 & 'quotes'.\npub fn demo(\n    x: i32,\n) -> i32 {\n    x\n}\n";
+        let sig = "pub fn demo(\n    x: i32,\n) -> i32 /* — 存储 'quotes' 🚀 */";
+        db.execute_params(
+            "INSERT INTO src VALUES ($1, $2, $3)",
+            &[
+                Value::String("src/demo.rs".to_string()),
+                Value::String("rust".to_string()),
+                Value::String(src_content.to_string()),
+            ],
+        )
+        .unwrap();
+        db.execute("INSERT INTO _hdb_code_files VALUES (1, 'src/demo.rs')")
+            .unwrap();
+        db.execute_params(
+            "INSERT INTO _hdb_code_symbols VALUES ($1, $2, $3, $4, $5)",
+            &[
+                Value::Int8(10),
+                Value::Int8(1),
+                Value::String("demo".to_string()),
+                Value::String(sig.to_string()),
+                Value::Int4(2),
+            ],
+        )
+        .unwrap();
+
+        let stats = build_symbol_cards(&db).expect("build_symbol_cards");
+        assert_eq!(stats.symbols_written, 1);
+
+        let rows = db
+            .query_params(
+                "SELECT signature, doc1l FROM _hdb_plugin_symbol_cards WHERE qualified = $1",
+                &[Value::String("demo".to_string())],
+            )
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(tuple_str(&rows[0], 0), sig);
+        assert_eq!(
+            tuple_str(&rows[0], 1),
+            "Stores values — supports 存储 🚀 & 'quotes'."
+        );
     }
 
     #[test]

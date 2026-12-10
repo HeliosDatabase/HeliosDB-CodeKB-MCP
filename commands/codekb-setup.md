@@ -18,16 +18,16 @@ If the binary is missing, offer the current crates.io install path first:
 cargo install heliosdb-codekb-mcp
 ```
 
-If the user has no Rust toolchain and is on Linux x86_64 (`uname -ms` shows `Linux x86_64`), offer the latest published binary artifact set to `~/.local/bin` and `chmod +x` it:
+If the user has no Rust toolchain on Linux (`x86_64` / `aarch64`) or macOS (`arm64` / `x86_64`), offer the `v0.3.0` prebuilt binary downloaded to `~/.local/bin` and `chmod +x`:
 
 ```bash
 mkdir -p ~/.local/bin
-curl -L https://github.com/HeliosDatabase/HeliosDB-CodeKB-MCP/releases/download/v0.2.3/heliosdb-codekb-mcp-linux-x86_64 \
+curl -L https://github.com/HeliosDatabase/HeliosDB-CodeKB-MCP/releases/download/v0.3.0/heliosdb-codekb-mcp-linux-x86_64 \
   -o ~/.local/bin/heliosdb-codekb-mcp
 chmod +x ~/.local/bin/heliosdb-codekb-mcp
 ```
 
-If the user wants this checkout instead of crates.io, offer to run `cargo install --path /abs/path/to/heliosdb-codekb-mcp --features native-binary-docs`. For macOS / aarch64 / other platforms without Rust, explain that native release artifacts are not yet published and source/crates install is required. Confirm before running.
+(Substitute `linux-aarch64`, `macos-aarch64`, or `macos-x86_64` as needed; `macos-x86_64` omits in-process ONNX `code-embed`.) If the user wants this checkout instead of crates.io, offer to run `cargo install --path /abs/path/to/heliosdb-codekb-mcp`. Confirm before running.
 
 ## 2. Ask about compact MCP mode
 
@@ -145,4 +145,4 @@ Tell the user:
 
 ## Honest caveat
 
-> Engine FK regression v3.28.0+ (incl. the pinned heliosdb-nano 3.36.1): on large repos (>~500 source files) the indexer's write phase would be very slow (~93 min on a 700-file repo) because per-write FK validation falls back to a linear scan inside the ingest transaction. **Mitigated since plugin v0.2.6:** ingest now wraps `code_index` in `SET bulk_load_mode = true` + `SET fk_validation = deferred`, deferring FK validation to COMMIT — measured ~14× faster code-graph phase on the pilot portfolio. The KB is regenerable from source, so the relaxed durability is acceptable. For very large monorepos, also pass `--background-quality` so the embedding pass runs detached instead of blocking the fast structural pass.
+> In `0.3.0` (`heliosdb-nano 5.0.0`), full cold ingest is ~2.84× faster than `0.2.x` (`3.36.1`), and `--git-changed` / `--only-paths` support fast incremental updates. For very large monorepos (`>~1k` files) with embeddings enabled, still pass `--background-quality` so the embedding pass runs detached instead of blocking the initial structural pass.

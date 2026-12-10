@@ -168,7 +168,8 @@ fn init_then_ingest_produces_expected_row_counts() {
             // Column absent ⇒ no embedder ran. Correct for the fast tier.
             let msg = e.to_string();
             assert!(
-                msg.contains("body_vec") && msg.contains("not found"),
+                msg.contains("body_vec")
+                    && (msg.contains("not found") || msg.contains("does not exist")),
                 "unexpected error probing body_vec on fast tier: {msg}"
             );
         }
@@ -213,6 +214,7 @@ fn second_ingest_does_not_duplicate_rows() {
     );
 }
 
+#[cfg(feature = "code-embed")]
 #[test]
 fn with_embeddings_populates_body_vec() {
     // Quality tier — synchronous embedding pass via in-process
@@ -245,6 +247,7 @@ fn with_embeddings_populates_body_vec() {
     );
 }
 
+#[cfg(feature = "code-embed")]
 #[test]
 fn background_quality_writes_progress_json_and_finalises() {
     // Parent runs fast pass synchronously; spawns detached child

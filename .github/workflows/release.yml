@@ -1,15 +1,33 @@
-# Plugin release — fires on `v*` tags, publishes the crate when the
-# CARGO_REGISTRY_TOKEN secret is configured, builds the matrix, and
-# uploads binaries to a GitHub Release. Tier 3 #16 in ROADMAP.md.
+# Plugin release — fires on `v*` tags, publishes the crate to crates.io,
+# creates/updates the GitHub Release, builds multi-platform release binaries,
+# and pushes multi-arch container images to ghcr.io.
 
 name: release
 
 on:
   push:
     tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Existing release tag (e.g. v0.3.0)'
+        required: true
+        type: string
+      build_binaries:
+        description: 'Build the binaries from the tag and attach them to the release first'
+        required: false
+        default: false
+        type: boolean
+      latest:
+        description: 'Also move :latest (auto = only if this is the newest non-prerelease release)'
+        required: false
+        default: auto
+        type: choice
+        options: [auto, 'true', 'false']
 
 permissions:
-  contents: write   # for `gh release` artifact upload
+  contents: write   # for GitHub Release creation + asset upload
+  packages: write   # for GHCR image push
 
 # Do not let a duplicate tag run cancel an in-flight crates.io publish.
 concurrency:
@@ -18,21 +36,27 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  CXXFLAGS: -include cstdint
 
 jobs:
   publish-crate:
-    name: crates.io publish
-    needs: build
-    runs-on: ubuntu-latest
+    name: crates.io publish & release
+    if: github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
     env:
       CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
       CRATE_NAME: heliosdb-codekb-mcp
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
 
       - uses: dtolnay/rust-toolchain@stable
 
       - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release
 
       - name: Verify tag matches Cargo.toml version
         id: package
@@ -47,6 +71,9 @@ jobs:
             exit 1
           fi
           echo "version=${version}" >> "$GITHUB_OUTPUT"
+
+      - name: Run unit tests
+        run: cargo test --locked --bin heliosdb-codekb-mcp
 
       - name: Check crates.io version
         id: crates
@@ -75,15 +102,11 @@ jobs:
 
       - name: Dry-run crate publish
         if: steps.crates.outputs.exists == 'false'
-        env:
-          OPENSSL_NO_VENDOR: "1"
-        run: cargo publish --dry-run
+        run: cargo publish --dry-run --locked
 
       - name: Publish crate
         if: steps.crates.outputs.exists == 'false' && env.CARGO_REGISTRY_TOKEN != ''
-        env:
-          OPENSSL_NO_VENDOR: "1"
-        run: cargo publish --token "$CARGO_REGISTRY_TOKEN"
+        run: cargo publish --locked --token "$CARGO_REGISTRY_TOKEN"
 
       - name: Publish skipped
         if: steps.crates.outputs.exists == 'false' && env.CARGO_REGISTRY_TOKEN == ''
@@ -95,29 +118,73 @@ jobs:
         run: |
           echo "::notice title=crates.io publish skipped::${CRATE_NAME} ${{ steps.package.outputs.version }} is already published."
 
-  build:
+      - name: Write release notes
+        run: |
+          set -euo pipefail
+          version="${{ steps.package.outputs.version }}"
+          base="https://github.com/${GITHUB_REPOSITORY}/blob/${GITHUB_REF_NAME}"
+          awk -v ver="$version" '
+            $0 ~ "^## \\[" ver "\\]" {flag=1; next}
+            flag && /^## / {exit}
+            flag {print}
+          ' CHANGELOG.md > release-notes.md
+          if [ ! -s release-notes.md ] || [ "$(wc -c < release-notes.md)" -gt 120000 ]; then
+            echo "See [CHANGELOG.md](${base}/CHANGELOG.md) for release notes." > release-notes.md
+          else
+            printf '\n\nFull changelog: [CHANGELOG.md](%s/CHANGELOG.md)\n' "$base" >> release-notes.md
+          fi
+          wc -c release-notes.md
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
+            gh release edit "${GITHUB_REF_NAME}" \
+              --title "${GITHUB_REF_NAME}" \
+              --notes-file release-notes.md
+          else
+            gh release create "${GITHUB_REF_NAME}" \
+              --title "${GITHUB_REF_NAME}" \
+              --notes-file release-notes.md
+          fi
+
+  build-binaries:
     name: ${{ matrix.os }} / ${{ matrix.target }}
+    needs: publish-crate
+    if: >-
+      ${{ !cancelled() && ((github.event_name == 'push' && needs.publish-crate.result == 'success')
+          || (github.event_name == 'workflow_dispatch' && inputs.build_binaries)) }}
     runs-on: ${{ matrix.os }}
+    env:
+      RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.version || github.ref_name }}
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
         include:
-          # linux x86_64 — the most-used pilot platform.
-          - os: ubuntu-latest
+          - os: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
             artifact: heliosdb-codekb-mcp-linux-x86_64
-            cross: false
-          # macOS x86_64 (Intel) — older dev machines.
+            cargo_args: --locked
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            artifact: heliosdb-codekb-mcp-linux-aarch64
+            cargo_args: --locked
+          - os: macos-15
+            target: aarch64-apple-darwin
+            artifact: heliosdb-codekb-mcp-macos-aarch64
+            cargo_args: --locked
           - os: macos-15-intel
             target: x86_64-apple-darwin
             artifact: heliosdb-codekb-mcp-macos-x86_64
-            cross: false
-          # TODO: aarch64 builds (Linux + macOS) fail due to rocksdb cross-compilation issues.
-          # Blocked on https://github.com/facebook/rocksdb/issues/...
-          # Will re-enable after upstream improvements or workaround is found.
+            # ort-sys 2.0.0-rc.15 omits prebuilt ONNX binaries for x86_64-apple-darwin.
+            cargo_args: --locked --no-default-features --features native-binary-docs,wrappers-semantic
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ env.RELEASE_TAG }}
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -125,66 +192,224 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
-          key: ${{ matrix.target }}
+          shared-key: release-${{ matrix.target }}
 
-      # `cross` for foreign-arch Linux; native cargo for everything else.
-      - name: Install cross (aarch64 linux only)
-        if: matrix.cross
-        run: cargo install cross --locked
+      - name: Install build dependencies (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake clang libclang-dev pkg-config libssl-dev
 
-      - name: Build
+      - name: Preserve released macOS minimum (11.0)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: echo 'MACOSX_DEPLOYMENT_TARGET=11.0' >> "$GITHUB_ENV"
+
+      - name: Build release binary
         env:
           CARGO_BUILD_TARGET: ${{ matrix.target }}
         run: |
-          cargo build --release --target ${{ matrix.target }} --features native-binary-docs
+          cargo build --release --target ${{ matrix.target }} ${{ matrix.cargo_args }}
 
-      - name: Strip binary (Unix only — keeps the artefact small)
+      - name: Strip binary
         working-directory: target/${{ matrix.target }}/release
         run: |
           if [ -f heliosdb-codekb-mcp ]; then
             strip heliosdb-codekb-mcp || true
           fi
 
+      - name: Package & smoke check
+        run: |
+          set -euo pipefail
+          mkdir -p release
+          cp "target/${{ matrix.target }}/release/heliosdb-codekb-mcp" "release/${{ matrix.artifact }}"
+          chmod +x "release/${{ matrix.artifact }}"
+          "./release/${{ matrix.artifact }}" --version
+
       - name: Compute sha256
-        working-directory: target/${{ matrix.target }}/release
+        working-directory: release
         run: |
           if command -v sha256sum >/dev/null; then
-            sha256sum heliosdb-codekb-mcp > heliosdb-codekb-mcp.sha256
+            sha256sum "${{ matrix.artifact }}" > "${{ matrix.artifact }}.sha256"
           else
-            shasum -a 256 heliosdb-codekb-mcp > heliosdb-codekb-mcp.sha256
+            shasum -a 256 "${{ matrix.artifact }}" > "${{ matrix.artifact }}.sha256"
           fi
-
-      - name: Package
-        working-directory: target/${{ matrix.target }}/release
-        run: |
-          mkdir -p ../../../release
-          cp heliosdb-codekb-mcp ../../../release/${{ matrix.artifact }}
-          cp heliosdb-codekb-mcp.sha256 ../../../release/${{ matrix.artifact }}.sha256
 
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.artifact }}
           path: release/
 
-  publish:
-    name: gh release
-    needs: publish-crate
-    runs-on: ubuntu-latest
+  attach-binaries:
+    name: Attach binaries to GitHub Release
+    needs: [publish-crate, build-binaries]
+    if: >-
+      ${{ !cancelled() && ((github.event_name == 'push' && needs.publish-crate.result == 'success')
+          || (github.event_name == 'workflow_dispatch' && inputs.build_binaries)) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.version || github.ref_name }}
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     steps:
-      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
-          path: ./release
+          path: dist
           merge-multiple: true
-      - name: Create GitHub Release
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Generate SHA256SUMS
         run: |
-          if gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
-            gh release upload "${GITHUB_REF_NAME}" ./release/* --clobber
+          set -euo pipefail
+          cd dist
+          find . -maxdepth 1 -type f -name 'heliosdb-codekb-mcp-*' ! -name '*.sha256' -printf '%f\n' \
+            | sort | xargs sha256sum > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Upload assets to GitHub Release
+        run: |
+          gh release upload "$RELEASE_TAG" dist/* --clobber --repo "$GITHUB_REPOSITORY"
+
+  docker-image:
+    name: Docker image → ghcr.io
+    needs: [publish-crate, attach-binaries]
+    if: >-
+      ${{ !cancelled() && ((github.event_name == 'workflow_dispatch'
+            && (!inputs.build_binaries || needs.attach-binaries.result == 'success'))
+          || (needs.publish-crate.result == 'success' && needs.attach-binaries.result == 'success')) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    env:
+      IMAGE: ghcr.io/heliosdatabase/heliosdb-codekb-mcp
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Resolve version
+        id: v
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_LATEST: ${{ inputs.latest }}
+        run: |
+          set -euo pipefail
+          if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
+            tag="$INPUT_VERSION"
           else
-            gh release create "${GITHUB_REF_NAME}" \
-              --title "${GITHUB_REF_NAME}" \
-              --generate-notes \
-              ./release/*
+            tag="$GITHUB_REF_NAME"
           fi
+          case "$tag" in v*) ;; *) tag="v$tag" ;; esac
+          if ! echo "$tag" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
+            echo "::error::not a release tag: $tag"; exit 1
+          fi
+          version="${tag#v}"
+          minor="$(echo "$version" | cut -d. -f1,2)"
+          newest="$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName -q .tagName)"
+          latest="${INPUT_LATEST:-auto}"
+          if [ "$latest" = "auto" ] || [ -z "$latest" ]; then
+            if [ "$tag" = "$newest" ] && [ "$version" = "${version%%-*}" ]; then latest=true; else latest=false; fi
+          fi
+          tags="${IMAGE}:${version},${IMAGE}:${tag}"
+          if [ "$version" = "${version%%-*}" ]; then
+            newest_patch="$(gh release list --repo "$GITHUB_REPOSITORY" --limit 1000 \
+                              --exclude-drafts --exclude-pre-releases \
+                              --json tagName -q '.[].tagName' \
+                            | grep -E "^v${minor//./\\.}\.[0-9]+$" | sort -V | tail -n 1 || true)"
+            if [ -z "$newest_patch" ] || [ "$tag" = "$newest_patch" ]; then
+              tags="${tags},${IMAGE}:${minor}"
+            else
+              echo "not moving :${minor} — newest ${minor} patch is ${newest_patch}"
+            fi
+          fi
+          if [ "$latest" = "true" ]; then tags="${tags},${IMAGE}:latest"; fi
+          echo "tag=$tag"           >> "$GITHUB_OUTPUT"
+          echo "version=$version"   >> "$GITHUB_OUTPUT"
+          echo "tags=$tags"         >> "$GITHUB_OUTPUT"
+          echo "created=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag version=$version newest=$newest latest=$latest"
+          echo "tags=$tags"
+
+      - uses: actions/checkout@v5
+
+      - name: Download + verify release binaries
+        id: bins
+        run: |
+          set -euo pipefail
+          tag="${{ steps.v.outputs.tag }}"
+          mkdir -p dl
+          gh release download "$tag" --repo "$GITHUB_REPOSITORY" --dir dl \
+            --pattern "heliosdb-codekb-mcp-linux-*" \
+            --pattern SHA256SUMS
+          (cd dl && grep -E 'heliosdb-codekb-mcp-linux-(x86_64|aarch64)$' SHA256SUMS | sha256sum -c -)
+          platforms=""
+          for pair in amd64:x86_64 arm64:aarch64; do
+            arch="${pair%%:*}"; bin_arch="${pair#*:}"
+            src="dl/heliosdb-codekb-mcp-linux-${bin_arch}"
+            if [ ! -f "$src" ]; then
+              if [ "$arch" = "amd64" ]; then
+                echo "::error::missing $src"; exit 1
+              fi
+              echo "::warning::skipping optional arch $arch ($src missing)"
+              continue
+            fi
+            mkdir -p "target/docker/${arch}"
+            install -m 0755 "$src" "target/docker/${arch}/heliosdb-codekb-mcp"
+            platforms="${platforms:+$platforms,}linux/${arch}"
+          done
+          ls -l target/docker/*/
+          echo "platforms=$platforms" >> "$GITHUB_OUTPUT"
+
+      - name: Set up QEMU (arm64 apt layer)
+        uses: docker/setup-qemu-action@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: Dockerfile.binary
+          platforms: ${{ steps.bins.outputs.platforms }}
+          push: true
+          provenance: false
+          tags: ${{ steps.v.outputs.tags }}
+          build-args: |
+            VERSION=${{ steps.v.outputs.version }}
+            REVISION=${{ github.sha }}
+            CREATED=${{ steps.v.outputs.created }}
+          annotations: |
+            index:org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            index:org.opencontainers.image.description=HeliosDB CodeKB MCP — local code+docs knowledge-base MCP server powered by HeliosDB-Nano
+            index:org.opencontainers.image.licenses=Apache-2.0
+            index:org.opencontainers.image.version=${{ steps.v.outputs.version }}
+
+      - name: Smoke test the pushed image
+        run: |
+          set -euo pipefail
+          ref="${IMAGE}:${{ steps.v.outputs.version }}"
+          docker run --rm "$ref" --version | grep -F "${{ steps.v.outputs.version }}"
+          docker run -d --name codekb-smoke -p 127.0.0.1:18765:8765 "$ref"
+          trap 'docker rm -f codekb-smoke >/dev/null 2>&1 || true' EXIT
+          ready=0
+          for _ in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:18765/info 2>/dev/null | grep -Fq '"wrapper_cache"'; then
+              ready=1
+              break
+            fi
+            sleep 1
+          done
+          if [ "$ready" -ne 1 ]; then
+            docker logs codekb-smoke || true
+            exit 1
+          fi
+          curl -fsS -X POST http://127.0.0.1:18765/mcp \
+            -H 'Content-Type: application/json' \
+            -d '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}' \
+            | grep -Fq '"tools"'

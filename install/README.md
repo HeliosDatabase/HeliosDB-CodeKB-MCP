@@ -11,9 +11,11 @@ install/install.sh
 ```
 
 By default this installs the latest crates.io release. Set
-`HELIOS_CODEKB_VERSION=v0.2.3` or another published tag to pin a GitHub
+`HELIOS_CODEKB_VERSION=v0.3.0` or another published tag to pin a GitHub
 release asset when one exists; unsupported platforms install the matching
 crates.io version.
+
+Container images are also available at `ghcr.io/heliosdatabase/heliosdb-codekb-mcp:0.3.0` (`linux/amd64` + `linux/arm64`).
 
 ## Claude Code
 
@@ -35,7 +37,7 @@ heliosdb-codekb-mcp serve --source /home/app/Helios \
 The daemon defaults to compact `helios(action, args)` mode and keeps the
 wrapper cache warm across Claude Code and Codex sessions.
 
-For this portfolio-scale checkout, the first completed KB was generated
-with `ingest --skip-code-graph --skip-linker`; full code-symbol and
-reference graph materialisation is intentionally deferred until the
-engine write path is tuned for the corpus size.
+For huge multi-repo portfolio checkouts (`10k+` files), a fast first-pass
+KB can still use `ingest --skip-code-graph --skip-linker`, while `0.3.0`
+(`heliosdb-nano 5.0.0`) delivers ~2.84× faster full code-graph ingest and
+supports `--only-paths` / `--git-changed` incremental refreshes.

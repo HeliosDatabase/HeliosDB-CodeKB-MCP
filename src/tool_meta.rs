@@ -2,7 +2,7 @@
 //!
 //! The engine advertises its tools without [`ToolAnnotations`] and, unless
 //! the client passes `verbose: true`, without `inputSchema`. This module
-//! fills both from the behaviour of the handlers in `heliosdb-nano` 3.36
+//! fills both from the behaviour of the handlers in `heliosdb-nano` 5.0
 //! and in [`crate::wrappers`], without changing dispatch.
 //!
 //! [`ToolAnnotations`]: https://modelcontextprotocol.io/specification/2025-11-25/server/tools
@@ -50,6 +50,18 @@ const DESC_INSERT: &str = "Insert one or more rows into a table.";
 const DESC_BRANCH_CREATE: &str = "Create a copy-on-write branch from an existing branch.";
 const DESC_BRANCH_LIST: &str = "List every branch in the database.";
 const DESC_BRANCH_MERGE: &str = "Merge a source branch into a target branch.";
+const DESC_BRANCH_DIFF: &str =
+    "Compare a source branch against a target branch and return per-table counts, changed rows, and conflict flags.";
+const DESC_BRANCH_DROP: &str =
+    "Drop a non-main branch so its rows, tombstones, and history are removed and the branch name can be reused.";
+const DESC_SESSION_OPEN: &str =
+    "Open an isolated, expiring _mcp_* database branch for the current MCP session.";
+const DESC_SESSION_DIFF: &str =
+    "Inspect row and table changes made inside the current session branch relative to its parent.";
+const DESC_SESSION_MERGE: &str =
+    "Merge the current session branch into its parent branch after checking privileges and conflicts.";
+const DESC_SESSION_CLOSE: &str =
+    "Close the current governed session and optionally drop its temporary branch.";
 const DESC_SEARCH: &str =
     "Run a vector-similarity search over a table that has an embedding column.";
 const DESC_TIME_TRAVEL: &str = "Run SQL with AS OF TIMESTAMP appended. The query executor still applies INSERT, UPDATE, and DELETE, so the call can write.";
@@ -243,6 +255,60 @@ const TOOLS: &[ToolMeta] = &[
         destructive: true,
         idempotent: false,
         schema: Some(schema_branch_merge),
+    },
+    ToolMeta {
+        name: "heliosdb_branch_diff",
+        title: "Diff branch",
+        description: Some(DESC_BRANCH_DIFF),
+        read_only: true,
+        destructive: false,
+        idempotent: true,
+        schema: Some(schema_branch_diff),
+    },
+    ToolMeta {
+        name: "heliosdb_branch_drop",
+        title: "Drop branch",
+        description: Some(DESC_BRANCH_DROP),
+        read_only: false,
+        destructive: true,
+        idempotent: false,
+        schema: Some(schema_branch_drop),
+    },
+    ToolMeta {
+        name: "session_open",
+        title: "Open session branch",
+        description: Some(DESC_SESSION_OPEN),
+        read_only: false,
+        destructive: false,
+        idempotent: false,
+        schema: Some(schema_session_open),
+    },
+    ToolMeta {
+        name: "session_diff",
+        title: "Diff session branch",
+        description: Some(DESC_SESSION_DIFF),
+        read_only: true,
+        destructive: false,
+        idempotent: true,
+        schema: Some(schema_session_diff),
+    },
+    ToolMeta {
+        name: "session_merge",
+        title: "Merge session branch",
+        description: Some(DESC_SESSION_MERGE),
+        read_only: false,
+        destructive: true,
+        idempotent: false,
+        schema: Some(schema_session_merge),
+    },
+    ToolMeta {
+        name: "session_close",
+        title: "Close session branch",
+        description: Some(DESC_SESSION_CLOSE),
+        read_only: false,
+        destructive: true,
+        idempotent: true,
+        schema: Some(schema_session_close),
     },
     ToolMeta {
         name: "heliosdb_search",
@@ -755,6 +821,115 @@ fn schema_branch_merge() -> JsonValue {
                 "type": "string",
                 "default": "main",
                 "description": "Branch that receives the merge. Defaults to main."
+            },
+            "strategy": {
+                "type": "string",
+                "enum": ["fail", "source_wins", "target_wins"],
+                "description": "Conflict resolution policy: fail, source_wins, or target_wins."
+            },
+            "dry_run": {
+                "type": "boolean",
+                "default": false,
+                "description": "When true, reports merge conflicts and row counts without writing."
+            }
+        }
+    })
+}
+
+fn schema_branch_diff() -> JsonValue {
+    json!({
+        "type": "object",
+        "required": ["source"],
+        "properties": {
+            "source": {
+                "type": "string",
+                "description": "Branch name to compare."
+            },
+            "target": {
+                "type": "string",
+                "default": "main",
+                "description": "Base branch to compare against. Defaults to main."
+            },
+            "table": {
+                "type": "string",
+                "description": "Optional table name to restrict the diff."
+            }
+        }
+    })
+}
+
+fn schema_branch_drop() -> JsonValue {
+    json!({
+        "type": "object",
+        "required": ["name"],
+        "properties": {
+            "name": {
+                "type": "string",
+                "description": "Name of the branch to drop. Must not be main."
+            }
+        }
+    })
+}
+
+fn schema_session_open() -> JsonValue {
+    json!({
+        "type": "object",
+        "properties": {
+            "from_branch": {
+                "type": "string",
+                "default": "main",
+                "description": "Parent branch to fork from. Defaults to main."
+            },
+            "label": {
+                "type": "string",
+                "description": "Optional suffix for the generated session branch name."
+            },
+            "expires_in_secs": {
+                "type": "integer",
+                "default": 3600,
+                "description": "Branch lifetime in seconds before automatic expiration. Defaults to 3600."
+            },
+            "expires_in_ms": {
+                "type": "integer",
+                "description": "Optional branch lifetime in milliseconds, overriding expires_in_secs when set."
+            }
+        }
+    })
+}
+
+fn schema_session_diff() -> JsonValue {
+    json!({
+        "type": "object",
+        "properties": {
+            "table": {
+                "type": "string",
+                "description": "Optional table name to restrict the session diff."
+            }
+        }
+    })
+}
+
+fn schema_session_merge() -> JsonValue {
+    json!({
+        "type": "object",
+        "properties": {
+            "dry_run": {
+                "type": "boolean",
+                "default": false,
+                "description": "When true, validate conflicts and privileges without writing changes. Defaults to false."
+            }
+        }
+    })
+}
+
+fn schema_session_close() -> JsonValue {
+    json!({
+        "type": "object",
+        "properties": {
+            "drop": {
+                "type": "boolean",
+                "default": true,
+                "description": "When true, drop the temporary session branch on close. Defaults to true."
             }
         }
     })
@@ -797,6 +972,12 @@ fn schema_time_travel() -> JsonValue {
             "sql": {
                 "type": "string",
                 "description": "SQL statement. AS OF TIMESTAMP is appended before execution."
+            },
+            "params": {
+                "type": "array",
+                "items": {},
+                "default": [],
+                "description": "Positional values bound to $1, $2, and so on. Defaults to an empty array."
             },
             "timestamp": {
                 "type": "string",
@@ -1501,13 +1682,22 @@ mod tests {
             env!("CARGO_MANIFEST_DIR"),
             "/tests/fixtures/tools_list_annotations.json"
         );
+        #[cfg(feature = "wrappers-semantic")]
         if std::env::var_os("UPDATE_SNAPSHOT").is_some() || !std::path::Path::new(path).exists() {
             if let Some(parent) = std::path::Path::new(path).parent() {
                 std::fs::create_dir_all(parent).unwrap();
             }
             std::fs::write(path, &actual).unwrap();
         }
-        let expected = std::fs::read_to_string(path).unwrap();
+        let expected_raw = std::fs::read_to_string(path).unwrap();
+        #[cfg(feature = "wrappers-semantic")]
+        let expected = expected_raw;
+        #[cfg(not(feature = "wrappers-semantic"))]
+        let expected = {
+            let mut rows: Vec<JsonValue> = serde_json::from_str(&expected_raw).unwrap();
+            rows.retain(|r| r["name"] != "helios_semantic_filter");
+            serde_json::to_string_pretty(&rows).expect("filtered snapshot json") + "\n"
+        };
         assert_eq!(actual, expected);
     }
 

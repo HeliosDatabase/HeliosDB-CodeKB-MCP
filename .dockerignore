@@ -1,0 +1,11 @@
+.git
+.helios-kb
+.fastembed_cache
+.heliosdb_history
+docs/test-reports
+dl
+dist
+release
+target/*
+!target/docker
+!target/docker/**

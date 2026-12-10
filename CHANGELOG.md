@@ -4,6 +4,62 @@ Format roughly follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 versions track [Semantic Versioning](https://semver.org/spec/v2.0.0.html) on the
 plugin's CLI + MCP-tool contract, NOT on the embedded engine version.
 
+## [0.3.0] — 2026-12-10
+
+Engine upgrade from `heliosdb-nano 3.36.1` to `heliosdb-nano 5.0.0`, persistent
+vector search (`wrappers-semantic`), targeted incremental ingest, and lock-free
+concurrent inspection. See [NANO_V5_UPGRADE_BENCHMARK_REPORT.md](./NANO_V5_UPGRADE_BENCHMARK_REPORT.md)
+for full head-to-head measurements (`v0.2.7` / `Nano 3.36.1` vs `v0.3.0` / `Nano 5.0.0`).
+
+### Changed
+
+- **Engine upgrade to `heliosdb-nano >=5.0.0, <6` (`5.0.0`).** Replaced the legacy
+  pre-4.x engine pin, bumped the crate and `.claude-plugin/plugin.json` to `0.3.0`,
+  and enabled `wrappers-semantic` (`heliosdb-nano/vector-persist`) in the default
+  feature set alongside `native-binary-docs` and `code-embed`.
+  - Release binary size drops **10.4%** (`75,291,016 B` / `72M` → `67,433,552 B` / `65M`).
+  - On the 1,151-file `Lite` corpus, cold ingest speeds up **2.84×** (`123.27 s` →
+    `43.33 s`), no-op re-ingest speeds up **2.67×** (`84.77 s` → `31.73 s`), HTTP
+    cold start drops **4.4×–9.6×** (`2,017–4,370 ms` → `455 ms`), and idle `VmRSS`
+    drops **48%–55%**.
+- **Cross-file linking, retrieval fallbacks, and incoming caller context.** Refined
+  linker edge generation (reducing `Lite` `_hdb_graph_edges` from `214,066` to
+  `98,787`), added tokenized fallback so natural-language queries on `outline_first`,
+  `ask_doc`, and `mega_ask` return populated answers instead of empty misses, and
+  enriched `symbol_card` / `ask_symbol` with incoming call-graph edges
+  (`CallDirection::Incoming`).
+
+### Added
+
+- **Persistent semantic filtering (`helios_semantic_filter`).** Replaced the
+  stub with persistent PQ-HNSW vector search via `heliosdb-nano/vector-persist`
+  (with lexical fallback when embeddings are absent), plus `--vector-compression
+  auto|pq|none` on `init` and `ingest`.
+- **Targeted incremental ingest (`--only-paths`, `--git-changed`).** `ingest`
+  now accepts explicit repository-relative path filters and git-changed paths
+  for fast single-file or diff-scoped refreshes.
+- **Lock-free concurrent `status` (via `open_read_only`).** `status --source`
+  can now report live KB counts and vector-index metadata concurrently while
+  `serve --http` holds the write lock.
+- **`POST /mcp` route and regression coverage.** Added `/mcp` alongside `POST /`
+  on the HTTP gateway, updated tool-annotation fixtures (`tests/fixtures/tools_list_annotations.json`),
+  and added `tests/nano_v5_regressions.rs`.
+- **Official container images (`ghcr.io/heliosdatabase/heliosdb-codekb-mcp`) and expanded release matrix.**
+  Added multi-stage `Dockerfile`, prebuilt-binary `Dockerfile.binary` (`debian:trixie-slim`),
+  `docker/docker-entrypoint.sh`, `.dockerignore`, and CI automation publishing
+  multi-arch (`linux/amd64`, `linux/arm64`) GHCR container images alongside
+  `linux-x86_64`, `linux-aarch64`, `macos-aarch64`, and `macos-x86_64` (built
+  without ONNX `code-embed`) GitHub Release binaries.
+
+### Fixed
+
+- **Nano 5.0.0 integration workarounds (`Cargo.toml`, `src/ingest.rs`).**
+  Enabled pure-Rust `tokenizers/fancy-regex` for `fastembed >= 7.8` under
+  `default-features = false`, enabled `ha-tier1` required by Nano 5.0.0's
+  `simple_fast.rs`, pre-bootstrapped the `body_vec` column in autocommit DDL
+  prior to transactional `drain_chunk`, and used autocommit `TRUNCATE _hdb_code_files CASCADE`
+  under `force_reparse`.
+
 ## [0.2.6] — 2026-06-15
 
 Ingest-performance patch for the pinned heliosdb-nano 3.36.1.

@@ -1,7 +1,7 @@
 # Plugin CI — runs on every push and PR.
 #
-# Engine is now pulled as a regular crates.io dep
-# (`heliosdb-nano = "3.22"`), so the workflow is single-checkout
+# Engine is pulled as a regular crates.io dep
+# (`heliosdb-nano = ">=5.0.0, <6"`), so the workflow is single-checkout
 # and a vanilla rust-cache covers it.
 
 name: ci
@@ -29,7 +29,7 @@ jobs:
     name: cargo fmt
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt
@@ -39,7 +39,7 @@ jobs:
     name: cargo clippy
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
@@ -50,18 +50,28 @@ jobs:
     name: cargo test
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --tests
 
   no-default-features:
     # Prove the leaner `--no-default-features` build still compiles
-    # (PDF/DOCX/XLSX disabled, native-binary-docs feature off).
+    # (PDF/DOCX/XLSX, ONNX code-embed, and wrappers-semantic disabled).
     name: cargo check --no-default-features
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo check --no-default-features
+
+  no-code-embed:
+    # Prove the full test suite passes without ONNX / `code-embed`.
+    name: cargo test (no code-embed)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --tests --no-default-features --features "native-binary-docs,wrappers-semantic"

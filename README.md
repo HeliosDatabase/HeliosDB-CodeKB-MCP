@@ -19,9 +19,16 @@ It is strongest on monorepos and portfolio-scale work where the agent
 would otherwise repeatedly rediscover the same architecture, docs, and
 file map.
 
-**Published release:** `0.2.5` on crates.io. It adds HTTP-first setup,
-`doctor`, compact `helios(action, args)` routing, exact `file_lookup` /
-`doc_lookup`, and repo-inventory fallback for fast portfolio KBs.
+**Current release (`0.3.0` / HeliosDB-Nano 5.0):** Upgrades the embedded
+engine from `heliosdb-nano 3.36.1` to `heliosdb-nano 5.0.0`, enabling
+persistent PQ-HNSW semantic search (`wrappers-semantic` /
+`helios_semantic_filter`), `--only-paths` / `--git-changed` incremental
+ingest, lock-free `open_read_only` inspection for `status`, a `POST /mcp`
+gateway route, and tokenized GraphRAG fallbacks
+([upgrade benchmark report](./NANO_V5_UPGRADE_BENCHMARK_REPORT.md),
+[changelog](./CHANGELOG.md)). Builds on the `0.2.x` crates.io line (`0.2.5`+)
+with HTTP-first setup, `doctor`, compact `helios(action, args)` routing, exact
+`file_lookup` / `doc_lookup`, and repo-inventory fallback for fast portfolio KBs.
 
 **Benchmark context:** v0.2.1 headline (qwen3-coder:30b on
 `/home/gpc/HDB/Full`): **−37.2 % model tokens vs no-MCP across 15 dev
@@ -71,9 +78,9 @@ also reduces tokens; both directions point the same way.
 
 - **Direct symbol lookups can still be cheaper through raw Read+Grep when the agent already knows the exact file and only needs a tiny span.** The v0.2.4 `file_lookup` / `doc_lookup` wrappers remove the worst exact-path regression, but symbol-card coverage still matters for "public types in crate X" style questions.
 - **Symbol-card population is content-hash-gated.** If `helios_symbol_card` returns `{"status": "not_found"}`, re-run `ingest` to backfill the cards. The Full benchmark report has a "Recommended Next Work" section calling out the cases where card coverage matters most.
-- **Cold-start cost is high on benchmarks** because each WITH-MCP run launches a fresh `serve` subprocess. Real agent sessions keep the server warm; the per-question cold start ratio improves with longer sessions.
-- **Full portfolio code-graph indexing still has an engine bottleneck.** Nano 3.36.1's cross-file resolver can become a long serial phase on very large KBs. Fast ingest mode remains useful for file/doc lookup and GraphRAG, but deep symbol cards need the engine-side resolver work to become adoption-grade on the largest portfolios.
-- **Engine-side FRs are queued.** Four engine improvements would unlock another step-change in both quality and cost — tracked in [`ENGINE_FRS_FROM_CODEKB_2026-05-26.md`](./ENGINE_FRS_FROM_CODEKB_2026-05-26.md). FR #1 (FK validation throughput) is the prerequisite for benching on `/home/gpc/HDB`-scale (10 k+ files) corpora; FR #4 (`tools/list verbose=false`) would compose with the existing `--mega-tool` for even smaller catalogue payloads.
+- **Cold-start cost is much lower in `0.3.0`, though persistent HTTP still wins.** Launching a `serve` subprocess per turn adds startup latency, whereas a warm HTTP daemon cuts steady-state wrapper queries to `~0.4 ms` p50 with `wrapper_cache` (`455 ms` server startup on the 1,151-file `Lite` corpus vs `2.02–4.37 s` in `0.2.7`).
+- **Nano 5.0.0 significantly improves full-portfolio ingest, with incremental escape hatches for day-2 updates.** Moving from Nano `3.36.1` to `5.0.0` cuts `Lite` cold ingest by **2.84×** (`123.3 s` → `43.3 s`) and idle `VmRSS` by **48%–55%**, while `--only-paths`, `--git-changed`, `--skip-linker`, `--skip-cross-file-resolve`, and `--skip-code-refs` avoid full re-indexes during routine edits. See [`NANO_V5_UPGRADE_BENCHMARK_REPORT.md`](./NANO_V5_UPGRADE_BENCHMARK_REPORT.md) for measurements and the remaining `5.0.1` upstream items.
+- **Engine-side FRs & upgrade tracking.** Historical `3.x` bottlenecks were tracked in [`ENGINE_FRS_FROM_CODEKB_2026-05-26.md`](./ENGINE_FRS_FROM_CODEKB_2026-05-26.md); current `5.0.0` comparison benchmarks and follow-up upstream items live in [`NANO_V5_UPGRADE_BENCHMARK_REPORT.md`](./NANO_V5_UPGRADE_BENCHMARK_REPORT.md).
 
 Use the plugin when the cross-modal / time-travel / catastrophe-prevention / answer-grounding value matters. The aggregate token win on broad workloads (−37 % on Full) is a bonus; the per-answer quality lift is the durable value.
 
@@ -87,35 +94,56 @@ cargo install heliosdb-codekb-mcp
 ```
 
 This is the recommended path for every platform (Linux x86_64,
-Linux aarch64, macOS Intel, macOS Apple Silicon). Current source
-version and crates.io release:
-**[0.2.5](https://crates.io/crates/heliosdb-codekb-mcp)**.
-First build pulls the engine (`heliosdb-nano`) and is slow (~10 min);
+Linux aarch64, macOS Intel, macOS Apple Silicon). Current release:
+**[`0.3.0`](https://crates.io/crates/heliosdb-codekb-mcp)** (targeting
+`heliosdb-nano 5.0`, published on crates.io, GitHub Releases, and
+`ghcr.io/heliosdatabase/heliosdb-codekb-mcp`). Default features
+(`native-binary-docs`, `code-embed`, `wrappers-semantic`) require
+**Rust >= 1.92**; on older toolchains or minimal hosts, pass
+`--no-default-features --features native-binary-docs,wrappers-semantic`.
+First build pulls the engine (`heliosdb-nano`) and takes several minutes;
 subsequent updates are cached.
 
 <details>
-<summary>Alternative: pre-built Linux x86_64 binary</summary>
+<summary>Alternative: pre-built binary</summary>
 
-A stripped Linux x86_64 binary is attached to the GitHub release for
-tagged versions that publish binary artifacts. Use this if your machine
-doesn't have a Rust toolchain handy. The links below currently point at
-the latest binary artifact set (`v0.2.3`); use `cargo install
-heliosdb-codekb-mcp` for the crates.io `0.2.5` release.
+Stripped binaries and `.sha256` checksums are attached to the `v0.3.0`
+GitHub Release for `linux-x86_64`, `linux-aarch64`, `macos-aarch64`, and
+`macos-x86_64` (`macos-x86_64` omits in-process ONNX `code-embed` because
+upstream `ort-sys` dropped Intel macOS prebuilts):
 
 ```bash
 curl -L \
-  https://github.com/HeliosDatabase/HeliosDB-CodeKB-MCP/releases/download/v0.2.3/heliosdb-codekb-mcp-linux-x86_64 \
+  https://github.com/HeliosDatabase/HeliosDB-CodeKB-MCP/releases/download/v0.3.0/heliosdb-codekb-mcp-linux-x86_64 \
   -o ~/.local/bin/heliosdb-codekb-mcp
 chmod +x ~/.local/bin/heliosdb-codekb-mcp
-# Optional but recommended: verify
-curl -sL https://github.com/HeliosDatabase/HeliosDB-CodeKB-MCP/releases/download/v0.2.3/heliosdb-codekb-mcp-linux-x86_64.sha256 \
-  | sha256sum -c -
+# Optional but recommended: verify against the release .sha256 asset
+curl -sL https://github.com/HeliosDatabase/HeliosDB-CodeKB-MCP/releases/download/v0.3.0/heliosdb-codekb-mcp-linux-x86_64.sha256
 ```
 
-macOS x86_64 binaries are also attached to tagged releases. Linux
-aarch64 / macOS Apple Silicon users should use
-`cargo install heliosdb-codekb-mcp` until native release artifacts are
-published.
+</details>
+
+<details>
+<summary>Alternative: container image (GHCR)</summary>
+
+Multi-arch images (`linux/amd64`, `linux/arm64`) are published at
+`ghcr.io/heliosdatabase/heliosdb-codekb-mcp`:
+
+```bash
+# HTTP daemon bound to host loopback, mounting your repo read-only and persisting the KB in /data:
+docker run -d --name helios-codekb \
+  -p 127.0.0.1:8765:8765 \
+  -v /abs/path/to/your/project:/workspace:ro \
+  -v helios-codekb:/data \
+  -e HELIOS_AUTO_INGEST=1 \
+  ghcr.io/heliosdatabase/heliosdb-codekb-mcp:0.3.0
+
+# Or run stdio MCP directly against a pre-indexed /data volume:
+docker run --rm -i \
+  -v /abs/path/to/your/project:/workspace:ro \
+  -v helios-codekb:/data \
+  ghcr.io/heliosdatabase/heliosdb-codekb-mcp:0.3.0 serve
+```
 
 </details>
 
@@ -125,7 +153,9 @@ published.
 ```bash
 git clone https://github.com/HeliosDatabase/HeliosDB-CodeKB-MCP
 cd heliosdb-codekb-mcp
-cargo build --release --features native-binary-docs
+cargo build --release
+# Or without in-process ONNX embeddings:
+# cargo build --release --no-default-features --features native-binary-docs,wrappers-semantic
 # binary: ./target/release/heliosdb-codekb-mcp
 ```
 
@@ -234,12 +264,14 @@ Then point the client at:
 | Route          | Method | Purpose                             |
 |----------------|--------|-------------------------------------|
 | `POST /`       | JSON-RPC 2.0 | Standard MCP request channel  |
+| `POST /mcp`    | JSON-RPC 2.0 | Alternate MCP HTTP endpoint   |
 | `GET /ws`      | WebSocket upgrade | Bidirectional stream      |
 | `GET /sse`     | Server-sent events | Progress notifications  |
 | `GET /info`    | One-shot discovery + cache stats         |
 
-The HTTP gateway honours `--mega-tool`, `--profile`, and
-`--strip-tool-descriptions` the same way the stdio path does.
+The HTTP gateway honours `--mega-tool`, `--no-mega-tool`, `--profile`,
+`--strip-tool-descriptions`, `--wrapper-cache-size`, and
+`--max-tool-result-bytes` the same way the stdio path does.
 
 ### Step 4 — verify
 
@@ -247,8 +279,10 @@ The HTTP gateway honours `--mega-tool`, `--profile`, and
 heliosdb-codekb-mcp status --source /abs/path/to/your/project
 ```
 
-You should see `kb-on-disk : exists` and a non-zero row count. If
-`status` reports an interrupted ingest, just re-run
+You should see `kb-on-disk : exists` and a non-zero row count. In `0.3.0`,
+`status --source <path>` opens the KB read-only (`open_read_only`) so you can
+inspect live row counts and vector-index metadata even while `serve --http`
+is running. If `status` reports an interrupted ingest, just re-run
 `heliosdb-codekb-mcp ingest --source <path>` — the checkpoint resumes
 from the last completed phase.
 
@@ -316,11 +350,18 @@ After Install:
 # Refresh the KB after meaningful source changes
 heliosdb-codekb-mcp ingest --source /abs/path/to/your/project
 
-# Inspect / sanity-check
+# Incremental refresh for modified/untracked git files or explicit paths (0.3.0+)
+heliosdb-codekb-mcp ingest --source /abs/path/to/your/project --git-changed
+heliosdb-codekb-mcp ingest --source /abs/path/to/your/project \
+    --only-paths src/wrappers.rs,src/ingest.rs
+
+# Inspect / diagnose
 heliosdb-codekb-mcp status                              # global summary
-heliosdb-codekb-mcp status --source /abs/path           # per-KB row counts
+heliosdb-codekb-mcp status --source /abs/path           # live per-KB row counts (read-only)
 heliosdb-codekb-mcp status --source /abs/path \
     --mcp-url http://127.0.0.1:8765                     # live cache stats (HTTP mode)
+heliosdb-codekb-mcp doctor --source /abs/path \
+    --mcp-url http://127.0.0.1:8765                     # config, lock holders, HTTP probe
 heliosdb-codekb-mcp config show                         # raw TOML config
 
 # Re-ingest with LLM distillation (one-sentence symbol summaries via
@@ -336,13 +377,15 @@ heliosdb-codekb-mcp ingest --source /abs/path \
 ## Ingest tiers
 
 Three knobs, picked at `init --ingest` or `ingest` time, scaling
-quality vs. wall time on the pilot corpus
-(`~/Helios/Nano`, 666 files / 18 k symbols / 115 k refs):
+quality vs. wall time (baseline pilot times below are from
+`~/Helios/Nano`, 666 files / 18 k symbols / 115 k refs on `0.2.x`;
+see [NANO_V5_UPGRADE_BENCHMARK_REPORT.md](./NANO_V5_UPGRADE_BENCHMARK_REPORT.md)
+for `0.3.0` / Nano `5.0.0` numbers on `Lite`):
 
 | Tier                       | Flag                    | Pilot wall   | What lights up                                  |
 |----------------------------|-------------------------|--------------|-------------------------------------------------|
-| **fast** (default)         | *(none)*                | **26 s**     | BM25 + hop-distance ranking on `helios_graphrag_search` |
-| **quality** (blocking)     | `--with-embeddings`     | 3 m 15 s     | Adds in-process FastEmbedder body vectors → paraphrase queries |
+| **fast** (default)         | *(none)*                | **26 s**     | BM25 + hop-distance ranking on `helios_graphrag_search` (and lexical fallback on `helios_semantic_filter`) |
+| **quality** (blocking)     | `--with-embeddings`     | 3 m 15 s     | Adds in-process FastEmbedder body vectors + persistent PQ-HNSW index (`--vector-compression auto\|pq\|none`) for `helios_semantic_filter` and paraphrase queries |
 | **background-quality**     | `--background-quality`  | **26 s parent** + ~2 m 50 s detached child | User-wait stays at 26 s; paraphrase quality lifts when the child finishes |
 
 Recommended for repos `>~1 000 files`: `--background-quality`.
@@ -378,20 +421,36 @@ Two layers, both honoured during the walk:
 ```text
 heliosdb-codekb-mcp <SUBCOMMAND>
 
-  init     [--source PATH] [--mode co-located|global|hybrid] [--kb PATH]
+  init     --source PATH [--mode co-located|global|hybrid] [--kb PATH]
            [--ingest] [--include-binary-docs BOOL]
            [--force] [--durable-writes]
            [--with-embeddings] [--background-quality]
+           [--vector-compression auto|pq|none]
+           [--with-llm-distill] [--llm-distill-* ...]
+           [--skip-linker] [--skip-cross-file-resolve]
+           [--skip-code-refs] [--skip-code-graph]
 
-  ingest   [--source PATH] [--include-binary-docs BOOL]
+  ingest   --source PATH [--include-binary-docs BOOL]
            [--force] [--durable-writes]
            [--with-embeddings] [--background-quality]
+           [--vector-compression auto|pq|none]
+           [--only-paths PATH,...] [--git-changed]
+           [--with-llm-distill] [--llm-distill-* ...]
+           [--skip-linker] [--skip-cross-file-resolve]
+           [--skip-code-refs] [--skip-code-graph]
 
-  serve    [--source PATH] [--http <ADDR>]
+  serve    --source PATH [--http <ADDR>] [--max-tool-result-bytes N]
+           [--profile minimal|standard|full]
+           [--strip-tool-descriptions MODE]
+           [--mega-tool | --no-mega-tool] [--wrapper-cache-size N]
 
   status   [--source PATH] [--mcp-url <URL>]
 
-  config   show | set-default-mode <MODE> | path
+  doctor   [--source PATH] [--mcp-url <URL>]
+
+  config   show | set-default-mode <MODE> | path |
+           set-serve [--profile PROFILE] [--strip-tool-descriptions MODE]
+                     [--mega-tool | --no-mega-tool] [--wrapper-cache-size N]
 ```
 
 ## Why a separate binary

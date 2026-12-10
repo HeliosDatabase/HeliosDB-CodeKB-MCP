@@ -1,7 +1,8 @@
 [package]
 name = "heliosdb-codekb-mcp"
-version = "0.2.7"
+version = "0.3.0"
 edition = "2021"
+rust-version = "1.88"
 description = "Local MCP server for code+docs knowledge bases, embedding HeliosDB-Nano as a library."
 license = "Apache-2.0"
 repository = "https://github.com/HeliosDatabase/HeliosDB-CodeKB-MCP"
@@ -20,12 +21,17 @@ name = "heliosdb-codekb-mcp"
 path = "src/main.rs"
 
 [features]
-default = ["native-binary-docs"]
+default = ["native-binary-docs", "code-embed", "wrappers-semantic"]
 
 # Pure-Rust binary-doc decoders (pdf-extract / docx-rs / calamine).
 # On by default; opt out with `--no-default-features` for a leaner
 # binary on hosts that only ingest code + markdown + plain text.
 native-binary-docs = ["dep:pdf-extract", "dep:docx-rs", "dep:calamine"]
+
+# In-process ONNX embedder (`fastembed` / BGE-Small-EN-V1.5, 384-dim).
+# On by default; requires Rust >= 1.92. Opt out on older toolchains or
+# minimal hosts via `--no-default-features --features native-binary-docs,wrappers-semantic`.
+code-embed = ["heliosdb-nano/code-embed", "dep:tokenizers"]
 
 # Routes PDF / Office / audio / image ingestion through the engine's
 # graph_rag::ingest_pdf / _office / _audio / _image, which POST to
@@ -34,26 +40,30 @@ native-binary-docs = ["dep:pdf-extract", "dep:docx-rs", "dep:calamine"]
 # wins for the formats it supports; native handles fallbacks).
 docling = []
 
-# Enables the `helios_semantic_filter` wrapper. Today a no-op flag —
-# the wrapper handler is stubbed with an explanatory error until the
-# engine publishes the `vector-persist` feature on crates.io (branch
-# `feat/persistent-pq-hnsw`, validated in
-# NANO_PERSISTENT_PQ_HNSW_ADOPTION.md). Once the engine publishes,
-# re-declare this feature as `["heliosdb-nano/vector-persist"]` and
-# rewrite `wrappers::semantic_filter_handler` to call the live API.
-wrappers-semantic = []
+# Enables the `helios_semantic_filter` wrapper and persistent PQ-HNSW
+# symbol vector indexing via `heliosdb-nano/vector-persist`.
+wrappers-semantic = ["heliosdb-nano/vector-persist"]
 
 [dependencies]
-# Version requirement: any 3.x ≥ 3.22.2 (caret-style). Pinned to the
-# 3.x major because the engine's MCP/code-graph/graph-rag surface
-# is a 3.x-stable contract. Run `cargo update -p heliosdb-nano` to
-# refresh the lockfile to the latest compatible publish.
-heliosdb-nano = { version = ">=3.22.2, <4", features = [
+# Version requirement: HeliosDB-Nano 5.x (rustls-based, persistent
+# PQ-HNSW, native multi-row VALUES + ON CONFLICT, FK validation GUCs,
+# incremental code_index only_paths/skip_* options). Run
+# `cargo update -p heliosdb-nano` to refresh the lockfile.
+heliosdb-nano = { version = ">=5.0.0, <6", default-features = false, features = [
+    "encryption",
+    "vector-search",
+    "ring-crypto",
+    # Nano 5.0.0 `simple_fast.rs` references `crate::replication::ha_state` unconditionally.
+    "ha-tier1",
     "code-graph",
     "graph-rag",
     "mcp-endpoint",
-    "code-embed",
 ] }
+
+# `fastembed >= 7.8` dropped unconditional `tokenizers/onig` when
+# `default-features = false` (as requested by `heliosdb-nano/code-embed`).
+# Activate pure-Rust `fancy-regex` whenever `code-embed` is enabled.
+tokenizers = { version = "0.23", optional = true, default-features = false, features = ["fancy-regex"] }
 
 clap = { version = "4", features = ["derive"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "io-std", "sync", "net", "signal"] }
@@ -102,17 +112,6 @@ tempfile = "3"
 # already pulls libc transitively.
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
-
-# Force vendored OpenSSL on Linux so cross-compilation (e.g. the
-# release.yml `aarch64-unknown-linux-gnu` matrix entry, run via
-# `cross`) doesn't need an arch-specific `libssl-dev:arm64` to be
-# installed inside the cross container.  Cargo's feature unification
-# pulls this `vendored` flag through to the transitive `openssl-sys`
-# brought in by `reqwest` from the engine.  macOS uses Security
-# framework (no openssl-sys), Windows uses schannel — neither
-# affected.
-[target.'cfg(target_os = "linux")'.dependencies]
-openssl-sys = { version = "0.9", features = ["vendored"] }
 
 [dev-dependencies]
 

@@ -468,7 +468,15 @@ fn assert_listed_tool(tool: &serde_json::Value, expected: &serde_json::Value) {
 #[test]
 fn tools_list_annotations_match_snapshot() {
     let expected = annotations_fixture();
-    let expected_rows = expected.as_array().expect("fixture array");
+    let expected_rows: Vec<serde_json::Value> = expected
+        .as_array()
+        .expect("fixture array")
+        .iter()
+        .filter(|row| {
+            cfg!(feature = "wrappers-semantic") || row["name"] != "helios_semantic_filter"
+        })
+        .cloned()
+        .collect();
     let server = ServerFixture::spawn(Some("full"), Some("none"));
     let payload = server.list_raw();
     let tools = payload["result"]["tools"].as_array().expect("tools array");

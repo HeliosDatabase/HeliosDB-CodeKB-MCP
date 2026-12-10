@@ -162,6 +162,15 @@
     "title": "Repository summary"
   },
   {
+    "description": "Rank indexed symbols by semantic similarity, with optional language, kind, and path filters.",
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "name": "helios_semantic_filter",
+    "openWorldHint": false,
+    "readOnlyHint": true,
+    "title": "Semantic symbol filter"
+  },
+  {
     "description": "Return one symbol's signature, short documentation, and a bounded list of callers and callees.",
     "destructiveHint": false,
     "idempotentHint": true,
@@ -187,6 +196,24 @@
     "openWorldHint": false,
     "readOnlyHint": false,
     "title": "Create branch"
+  },
+  {
+    "description": "Compare a source branch against a target branch and return per-table counts, changed rows, and conflict flags.",
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "name": "heliosdb_branch_diff",
+    "openWorldHint": false,
+    "readOnlyHint": true,
+    "title": "Diff branch"
+  },
+  {
+    "description": "Drop a non-main branch so its rows, tombstones, and history are removed and the branch name can be reused.",
+    "destructiveHint": true,
+    "idempotentHint": false,
+    "name": "heliosdb_branch_drop",
+    "openWorldHint": false,
+    "readOnlyHint": false,
+    "title": "Drop branch"
   },
   {
     "description": "List every branch in the database.",
@@ -313,5 +340,41 @@
     "openWorldHint": false,
     "readOnlyHint": false,
     "title": "Time-travel query"
+  },
+  {
+    "description": "Close the current governed session and optionally drop its temporary branch.",
+    "destructiveHint": true,
+    "idempotentHint": true,
+    "name": "session_close",
+    "openWorldHint": false,
+    "readOnlyHint": false,
+    "title": "Close session branch"
+  },
+  {
+    "description": "Inspect row and table changes made inside the current session branch relative to its parent.",
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "name": "session_diff",
+    "openWorldHint": false,
+    "readOnlyHint": true,
+    "title": "Diff session branch"
+  },
+  {
+    "description": "Merge the current session branch into its parent branch after checking privileges and conflicts.",
+    "destructiveHint": true,
+    "idempotentHint": false,
+    "name": "session_merge",
+    "openWorldHint": false,
+    "readOnlyHint": false,
+    "title": "Merge session branch"
+  },
+  {
+    "description": "Open an isolated, expiring _mcp_* database branch for the current MCP session.",
+    "destructiveHint": false,
+    "idempotentHint": false,
+    "name": "session_open",
+    "openWorldHint": false,
+    "readOnlyHint": false,
+    "title": "Open session branch"
   }
 ]

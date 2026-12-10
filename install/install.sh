@@ -3,10 +3,10 @@ set -euo pipefail
 
 # Install heliosdb-codekb-mcp into ~/.local/bin by default.
 #
-# Published release assets currently cover Linux x86_64 and macOS x86_64.
-# By default this installs the latest crates.io release. Set
-# HELIOS_CODEKB_VERSION=vX.Y.Z to pin a GitHub release asset when available,
-# or the matching crates.io version on unsupported platforms.
+# Published release assets cover Linux x86_64, Linux aarch64, macOS Apple Silicon
+# (aarch64), and macOS x86_64. By default this installs the latest crates.io
+# release. Set HELIOS_CODEKB_VERSION=vX.Y.Z to pin a GitHub release asset when
+# available, or the matching crates.io version on unsupported platforms.
 
 VERSION="${HELIOS_CODEKB_VERSION:-}"
 PREFIX="${PREFIX:-$HOME/.local}"
@@ -22,6 +22,12 @@ asset=""
 case "$os:$arch" in
   Linux:x86_64)
     asset="heliosdb-codekb-mcp-linux-x86_64"
+    ;;
+  Linux:aarch64|Linux:arm64)
+    asset="heliosdb-codekb-mcp-linux-aarch64"
+    ;;
+  Darwin:arm64|Darwin:aarch64)
+    asset="heliosdb-codekb-mcp-macos-aarch64"
     ;;
   Darwin:x86_64)
     asset="heliosdb-codekb-mcp-macos-x86_64"
@@ -50,10 +56,10 @@ else
   if [ -n "$VERSION" ]; then
     crate_version="${VERSION#v}"
     echo "installing heliosdb-codekb-mcp $crate_version from crates.io"
-    cargo install heliosdb-codekb-mcp --version "$crate_version" --features native-binary-docs --root "$PREFIX"
+    cargo install heliosdb-codekb-mcp --version "$crate_version" --root "$PREFIX"
   else
     echo "installing latest heliosdb-codekb-mcp from crates.io"
-    cargo install heliosdb-codekb-mcp --features native-binary-docs --root "$PREFIX"
+    cargo install heliosdb-codekb-mcp --root "$PREFIX"
   fi
 fi
 
