@@ -23,6 +23,11 @@ on:
         required: false
         default: false
         type: boolean
+      target_filter:
+        description: 'Optional Rust target triple to build (empty = all matrix targets)'
+        required: false
+        default: ''
+        type: string
       build_docker:
         description: 'Build and push the multi-arch GHCR container image from release binaries'
         required: false
@@ -225,35 +230,53 @@ jobs:
 
     steps:
       - uses: actions/checkout@v5
+        if: github.event_name == 'push' || inputs.target_filter == '' || inputs.target_filter == matrix.target
         with:
           ref: ${{ env.RELEASE_TAG }}
 
       - uses: dtolnay/rust-toolchain@stable
+        if: github.event_name == 'push' || inputs.target_filter == '' || inputs.target_filter == matrix.target
         with:
           targets: ${{ matrix.target }}
 
       - uses: Swatinem/rust-cache@v2
+        if: github.event_name == 'push' || inputs.target_filter == '' || inputs.target_filter == matrix.target
         with:
           shared-key: release-${{ matrix.target }}
 
       - name: Install build dependencies (Linux)
-        if: runner.os == 'Linux'
+        if: runner.os == 'Linux' && (github.event_name == 'push' || inputs.target_filter == '' || inputs.target_filter == matrix.target)
         run: |
           sudo apt-get update
           sudo apt-get install -y cmake clang libclang-dev pkg-config libssl-dev
 
-      - name: Preserve released macOS minimum (11.0)
-        if: runner.os == 'macOS'
+      - name: Configure macOS deployment target & Clang runtime
+        if: runner.os == 'macOS' && (github.event_name == 'push' || inputs.target_filter == '' || inputs.target_filter == matrix.target)
         shell: bash
-        run: echo 'MACOSX_DEPLOYMENT_TARGET=11.0' >> "$GITHUB_ENV"
+        run: |
+          set -euo pipefail
+          if [ "${{ matrix.target }}" = "aarch64-apple-darwin" ]; then
+            echo "MACOSX_DEPLOYMENT_TARGET=13.4" >> "$GITHUB_ENV"
+            rt_lib="$(xcrun clang --print-runtime-dir)/libclang_rt.osx.a"
+            if [ -f "$rt_lib" ]; then
+              echo "Linking Clang Darwin runtime: $rt_lib"
+              echo "RUSTFLAGS=-C link-arg=${rt_lib}" >> "$GITHUB_ENV"
+            else
+              echo "RUSTFLAGS=-C link-arg=-fobjc-link-runtime" >> "$GITHUB_ENV"
+            fi
+          else
+            echo "MACOSX_DEPLOYMENT_TARGET=11.0" >> "$GITHUB_ENV"
+          fi
 
       - name: Build release binary
+        if: github.event_name == 'push' || inputs.target_filter == '' || inputs.target_filter == matrix.target
         env:
           CARGO_BUILD_TARGET: ${{ matrix.target }}
         run: |
           cargo build --release --target ${{ matrix.target }} ${{ matrix.cargo_args }}
 
       - name: Strip binary
+        if: github.event_name == 'push' || inputs.target_filter == '' || inputs.target_filter == matrix.target
         working-directory: target/${{ matrix.target }}/release
         run: |
           if [ -f heliosdb-codekb-mcp ]; then
@@ -261,6 +284,7 @@ jobs:
           fi
 
       - name: Package & smoke check
+        if: github.event_name == 'push' || inputs.target_filter == '' || inputs.target_filter == matrix.target
         run: |
           set -euo pipefail
           mkdir -p release
@@ -269,6 +293,7 @@ jobs:
           "./release/${{ matrix.artifact }}" --version
 
       - name: Compute sha256
+        if: github.event_name == 'push' || inputs.target_filter == '' || inputs.target_filter == matrix.target
         working-directory: release
         run: |
           if command -v sha256sum >/dev/null; then
@@ -278,6 +303,7 @@ jobs:
           fi
 
       - uses: actions/upload-artifact@v4
+        if: github.event_name == 'push' || inputs.target_filter == '' || inputs.target_filter == matrix.target
         with:
           name: ${{ matrix.artifact }}
           path: release/
@@ -295,6 +321,12 @@ jobs:
       RELEASE_TAG: ${{ needs.create-release.outputs.tag }}
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     steps:
+      - name: Download existing release binaries (for partial matrix runs)
+        run: |
+          mkdir -p dist
+          gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --dir dist \
+            --pattern "heliosdb-codekb-mcp-*" --clobber || true
+
       - uses: actions/download-artifact@v4
         with:
           path: dist
