@@ -92,6 +92,8 @@ const WRAPPER_TOOLS: &[&str] = &[
     "helios_doc_drill",
     #[cfg(feature = "wrappers-semantic")]
     "helios_semantic_filter",
+    "helios_atlas",
+    "helios_doc_drift",
     "helios_git_summary",
     "helios_symbol_card",
 ];
@@ -107,6 +109,7 @@ const MINIMAL_ALLOW: &[&str] = &[
     "helios_doc_drill",
     #[cfg(feature = "wrappers-semantic")]
     "helios_semantic_filter",
+    "helios_atlas",
     "helios_symbol_card",
     "heliosdb_query",
 ];
@@ -125,6 +128,8 @@ const STANDARD_ALLOW: &[&str] = &[
     "helios_doc_drill",
     #[cfg(feature = "wrappers-semantic")]
     "helios_semantic_filter",
+    "helios_atlas",
+    "helios_doc_drift",
     "helios_git_summary",
     "helios_symbol_card",
     // read-only engine surface
@@ -134,6 +139,8 @@ const STANDARD_ALLOW: &[&str] = &[
     "helios_lsp_definition",
     "helios_lsp_references",
     "helios_ast_diff",
+    "heliosdb_branch_list",
+    "heliosdb_branch_diff",
 ];
 
 /// Names of plugin wrapper tools — consumed by the consistency test
@@ -403,6 +410,7 @@ mod tests {
             "helios_doc_drill",
             #[cfg(feature = "wrappers-semantic")]
             "helios_semantic_filter",
+            "helios_atlas",
             "helios_symbol_card",
         ];
         for w in WRAPPER_TOOLS {

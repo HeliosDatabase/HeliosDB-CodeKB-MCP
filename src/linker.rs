@@ -425,6 +425,445 @@ fn is_ident_char(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_' || b == b':' || b == b'.'
 }
 
+/// Counts returned by [`link_artifacts_and_docs_bulk`].
+#[derive(Debug, Clone, Default)]
+pub struct ArtifactLinkStats {
+    pub artifact_nodes: u64,
+    pub references_artifact_edges: u64,
+    pub doc_links_edges: u64,
+    pub resolves_to_edges: u64,
+}
+
+/// Extract virtual operational `Artifact` nodes (`*.yml`, `*.bash`, `--flags`,
+/// `schema.table`, host FQDNs / GitLab URLs) and Markdown/wiki doc links across
+/// indexed `DocChunk` rows, persisting `REFERENCES_ARTIFACT`, `DOC_LINKS_TO`,
+/// and cross-file / cross-repo `RESOLVES_TO` edges in bulk.
+pub fn link_artifacts_and_docs_bulk(db: &EmbeddedDatabase) -> Result<ArtifactLinkStats> {
+    use crate::artifacts::{extract_markdown_signals_for_doc, ArtifactKind};
+    use crate::frontmatter::{parse_doc_rel_path_from_source_ref, strip_breadcrumb_header};
+    use heliosdb_nano::{graph_rag::schema::ensure_tables, Value};
+    use std::collections::{BTreeMap, HashMap, HashSet};
+
+    ensure_tables(db)?;
+
+    let v_str = |v: Option<&Value>| match v {
+        Some(Value::String(s)) => Some(s.clone()),
+        _ => None,
+    };
+    let v_i64 = |v: Option<&Value>| match v {
+        Some(Value::Int8(n)) => Some(*n),
+        Some(Value::Int4(n)) => Some(i64::from(*n)),
+        _ => None,
+    };
+
+    // 1. Load DocChunk & DocSection nodes to scan signals & resolve internal doc links.
+    struct ChunkRow {
+        node_id: i64,
+        rel_path: String,
+        body: String,
+    }
+    let mut chunks: Vec<ChunkRow> = Vec::new();
+    // Preferred landing node per normalized doc rel_path (`DocSection` :sec:0 -> earliest chunk).
+    let mut doc_targets: HashMap<String, i64> = HashMap::new();
+    let mut doc_stem_targets: HashMap<String, Vec<i64>> = HashMap::new();
+
+    for row in db.query(
+        "SELECT node_id, node_kind, source_ref, text FROM _hdb_graph_nodes WHERE source_ref LIKE 'doc:%' ORDER BY node_id ASC",
+        &[],
+    )? {
+        let (Some(node_id), Some(kind), Some(src_ref)) = (
+            v_i64(row.values.first()),
+            v_str(row.values.get(1)),
+            v_str(row.values.get(2)),
+        ) else {
+            continue;
+        };
+        let Some(rel_path) = parse_doc_rel_path_from_source_ref(&src_ref).map(str::to_string) else {
+            continue;
+        };
+        let rel_lower = rel_path.to_ascii_lowercase();
+        if kind == "DocSection" || !doc_targets.contains_key(&rel_lower) {
+            doc_targets.insert(rel_lower.clone(), node_id);
+        }
+        if let Some(stem) = std::path::Path::new(&rel_lower)
+            .file_stem()
+            .and_then(|s| s.to_str())
+        {
+            doc_stem_targets
+                .entry(stem.to_string())
+                .or_default()
+                .push(node_id);
+        }
+        if kind == "DocChunk" {
+            let text = v_str(row.values.get(3)).unwrap_or_default();
+            let body = strip_breadcrumb_header(&text).to_string();
+            chunks.push(ChunkRow {
+                node_id,
+                rel_path,
+                body,
+            });
+        }
+    }
+
+    // 2. Existing Artifact & CodeFile / CodeSymbol nodes for idempotent upsert & RESOLVES_TO binding.
+    let mut existing_nodes_by_ref: HashMap<String, i64> = HashMap::new();
+    let mut existing_artifact_ids: Vec<(String, i64)> = Vec::new();
+    for row in db.query(
+        "SELECT node_id, source_ref, node_kind FROM _hdb_graph_nodes WHERE source_ref LIKE 'artifact:%' OR source_ref LIKE 'code_file:%' OR source_ref LIKE 'code_symbol:%'",
+        &[],
+    )? {
+        if let (Some(nid), Some(src_ref), Some(kind)) = (
+            v_i64(row.values.first()),
+            v_str(row.values.get(1)),
+            v_str(row.values.get(2)),
+        ) {
+            if kind == "Artifact" {
+                existing_artifact_ids.push((src_ref.clone(), nid));
+            }
+            existing_nodes_by_ref.insert(src_ref, nid);
+        }
+    }
+
+    // Optional code files + symbols for cross-repo artifact resolution.
+    // Note: query `_hdb_code_files` and `_hdb_code_symbols` separately (no JOIN)
+    // because Nano's first-pass planner can return 0 rows on a freshly created JOIN.
+    let mut code_file_paths: Vec<String> = Vec::new();
+    let mut code_symbol_by_file: HashMap<String, i64> = HashMap::new();
+    let mut code_symbol_by_name: HashMap<String, i64> = HashMap::new();
+    if db
+        .query("SELECT 1 FROM _hdb_code_files LIMIT 1", &[])
+        .is_ok()
+    {
+        let mut non_md_file_path: HashMap<i64, String> = HashMap::new();
+        for row in db
+            .query(
+                "SELECT node_id, path, COALESCE(lang, '') FROM _hdb_code_files",
+                &[],
+            )
+            .or_else(|_| db.query("SELECT node_id, path FROM _hdb_code_files", &[]))?
+        {
+            if let (Some(fid), Some(p)) = (v_i64(row.values.first()), v_str(row.values.get(1))) {
+                let lang = v_str(row.values.get(2)).unwrap_or_default();
+                let is_md = lang.eq_ignore_ascii_case("markdown")
+                    || p.to_ascii_lowercase().ends_with(".md")
+                    || p.to_ascii_lowercase().ends_with(".markdown")
+                    || p.to_ascii_lowercase().ends_with(".mdx");
+                if !is_md {
+                    code_file_paths.push(p.clone());
+                    non_md_file_path.insert(fid, p);
+                }
+            }
+        }
+        if let Ok(sym_rows) = db.query("SELECT node_id, file_id, name FROM _hdb_code_symbols", &[])
+        {
+            for row in sym_rows {
+                if let (Some(sid), Some(fid), Some(sname)) = (
+                    v_i64(row.values.first()),
+                    v_i64(row.values.get(1)),
+                    v_str(row.values.get(2)),
+                ) {
+                    let Some(fpath) = non_md_file_path.get(&fid) else {
+                        continue;
+                    };
+                    if let Some(&gnid) = existing_nodes_by_ref.get(&format!("code_symbol:{sid}")) {
+                        code_symbol_by_file
+                            .entry(fpath.to_ascii_lowercase())
+                            .or_insert(gnid);
+                        code_symbol_by_name
+                            .entry(sname.to_ascii_lowercase())
+                            .or_insert(gnid);
+                    }
+                }
+            }
+        }
+    }
+    if db
+        .query("SELECT 1 FROM _hdb_plugin_file_provenance LIMIT 1", &[])
+        .is_ok()
+    {
+        if let Ok(rows) = db.query(
+            "SELECT rel_path FROM _hdb_plugin_file_provenance WHERE file_kind != 'markdown'",
+            &[],
+        ) {
+            for r in rows {
+                if let Some(p) = v_str(r.values.first()) {
+                    code_file_paths.push(p);
+                }
+            }
+        }
+    }
+    code_file_paths.sort();
+    code_file_paths.dedup();
+
+    // Index non-doc code files by lowercase exact path and unique basename so `db_mem_opt.bash`
+    // matches `scripts/db_mem_opt.bash` cleanly.
+    let mut code_file_by_suffix: HashMap<String, String> = HashMap::new();
+    let mut code_file_basenames: HashMap<String, Vec<String>> = HashMap::new();
+    for p in &code_file_paths {
+        let lower = p.to_ascii_lowercase();
+        code_file_by_suffix.insert(lower.clone(), p.clone());
+        if let Some(base) = std::path::Path::new(&lower)
+            .file_name()
+            .and_then(|s| s.to_str())
+        {
+            code_file_basenames
+                .entry(base.to_string())
+                .or_default()
+                .push(p.clone());
+        }
+    }
+
+    // 3. Scan chunks for Artifact mentions & DOC_LINKS_TO edges.
+    let mut wanted_artifacts: BTreeMap<String, (ArtifactKind, String)> = BTreeMap::new();
+    let mut ref_artifact_edges: HashSet<(i64, String)> = HashSet::new();
+    let mut doc_link_edges: HashSet<(i64, i64)> = HashSet::new();
+
+    for ch in &chunks {
+        let sig = extract_markdown_signals_for_doc(&ch.rel_path, &ch.body);
+        for m in sig.artifacts {
+            let src_ref = m.kind.source_ref(&m.canonical);
+            wanted_artifacts
+                .entry(src_ref.clone())
+                .or_insert_with(|| (m.kind, m.display.clone()));
+            ref_artifact_edges.insert((ch.node_id, src_ref));
+        }
+        for link in sig.doc_links {
+            let target_lower = link.resolved_target.to_ascii_lowercase();
+            let resolved = doc_targets.get(&target_lower).copied().or_else(|| {
+                if !link.is_wikilink {
+                    return None;
+                }
+                let stem = std::path::Path::new(&link.raw_target.to_ascii_lowercase())
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(&target_lower)
+                    .to_string();
+                let candidates = doc_stem_targets.get(&stem)?;
+                let uniq: HashSet<i64> = candidates.iter().copied().collect();
+                (uniq.len() == 1).then(|| candidates[0])
+            });
+            if let Some(target_nid) = resolved {
+                if target_nid != ch.node_id {
+                    doc_link_edges.insert((ch.node_id, target_nid));
+                }
+            }
+        }
+    }
+
+    // 4. Plan RESOLVES_TO targets (may introduce lightweight `CodeFile` nodes on demand).
+    let mut needed_code_files: BTreeMap<String, String> = BTreeMap::new(); // code_file:<path> -> rel_path
+    let mut resolves_to_refs: HashSet<(String, String)> = HashSet::new(); // (artifact_ref, target_ref)
+    let mut resolves_to_nids: HashSet<(String, i64)> = HashSet::new(); // (artifact_ref, target_node_id)
+
+    for (art_ref, (kind, display)) in &wanted_artifacts {
+        if *kind != ArtifactKind::ScriptOrFile {
+            continue;
+        }
+        let canon = display.to_ascii_lowercase();
+        let matched_code_path = code_file_by_suffix.get(&canon).cloned().or_else(|| {
+            let base = std::path::Path::new(&canon)
+                .file_name()
+                .and_then(|s| s.to_str())?;
+            let list = code_file_basenames.get(base)?;
+            if list.len() == 1 {
+                Some(list[0].clone())
+            } else {
+                list.iter()
+                    .find(|p| p.to_ascii_lowercase().ends_with(&format!("/{canon}")))
+                    .cloned()
+            }
+        });
+        if let Some(code_path) = matched_code_path {
+            let lower = code_path.to_ascii_lowercase();
+            if let Some(&sym_nid) = code_symbol_by_file.get(&lower) {
+                resolves_to_nids.insert((art_ref.clone(), sym_nid));
+            } else {
+                let cf_ref = format!("code_file:{code_path}");
+                if let Some(&existing_nid) = existing_nodes_by_ref.get(&cf_ref) {
+                    resolves_to_nids.insert((art_ref.clone(), existing_nid));
+                } else {
+                    needed_code_files.insert(cf_ref.clone(), code_path);
+                    resolves_to_refs.insert((art_ref.clone(), cf_ref));
+                }
+            }
+        } else if let Some(&doc_nid) = doc_targets.get(&canon) {
+            resolves_to_nids.insert((art_ref.clone(), doc_nid));
+        } else {
+            let stem = canon.split('.').next().unwrap_or(&canon);
+            if let Some(&sym_nid) = code_symbol_by_name.get(stem) {
+                resolves_to_nids.insert((art_ref.clone(), sym_nid));
+            }
+        }
+    }
+
+    // 5. Commit transactional diff in bulk SQL batches.
+    let mut stats = ArtifactLinkStats::default();
+    let owned = !db.in_transaction();
+    if owned {
+        db.begin()?;
+    }
+
+    let res = (|| -> Result<()> {
+        db.execute(
+            "DELETE FROM _hdb_graph_edges WHERE edge_kind IN ('REFERENCES_ARTIFACT', 'DOC_LINKS_TO', 'RESOLVES_TO')",
+        )?;
+
+        // Drop stale Artifact nodes no longer referenced.
+        let mut stale_artifacts: Vec<i64> = existing_artifact_ids
+            .iter()
+            .filter(|(src, _)| !wanted_artifacts.contains_key(src))
+            .map(|(_, nid)| *nid)
+            .collect();
+        stale_artifacts.sort_unstable();
+        stale_artifacts.dedup();
+        if !stale_artifacts.is_empty() {
+            for batch in stale_artifacts.chunks(200) {
+                let csv = batch
+                    .iter()
+                    .map(i64::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                db.execute(&format!(
+                    "DELETE FROM _hdb_graph_edges WHERE from_node IN ({csv}) OR to_node IN ({csv})"
+                ))?;
+                db.execute(&format!(
+                    "DELETE FROM _hdb_graph_nodes WHERE node_id IN ({csv})"
+                ))?;
+            }
+        }
+
+        // Map existing retained Artifact nodes.
+        let mut artifact_nid_map: HashMap<String, i64> = existing_artifact_ids
+            .into_iter()
+            .filter(|(src, _)| wanted_artifacts.contains_key(src))
+            .collect();
+
+        // Bulk-insert missing Artifact nodes.
+        let missing_artifacts: Vec<(&String, &(ArtifactKind, String))> = wanted_artifacts
+            .iter()
+            .filter(|(src, _)| !artifact_nid_map.contains_key(*src))
+            .collect();
+        for batch in missing_artifacts.chunks(200) {
+            let mut sql = String::from(
+                "INSERT INTO _hdb_graph_nodes (node_kind, source_ref, title, text) VALUES ",
+            );
+            let mut params: Vec<Value> = Vec::with_capacity(batch.len() * 4);
+            for (i, (src_ref, (kind, display))) in batch.iter().enumerate() {
+                if i != 0 {
+                    sql.push_str(", ");
+                }
+                let b = params.len();
+                sql.push_str(&format!("('Artifact', ${}, ${}, ${})", b + 1, b + 2, b + 3));
+                params.push(Value::String((*src_ref).clone()));
+                params.push(Value::String(display.clone()));
+                params.push(Value::String(kind.as_str().to_string()));
+            }
+            sql.push_str(" RETURNING node_id");
+            let (_, returned) = db.execute_params_returning(&sql, &params)?;
+            for ((src_ref, _), row) in batch.iter().zip(returned) {
+                if let Some(nid) = v_i64(row.values.first()) {
+                    artifact_nid_map.insert((*src_ref).clone(), nid);
+                }
+            }
+        }
+        stats.artifact_nodes = artifact_nid_map.len() as u64;
+
+        // Bulk-insert any newly bound CodeFile target nodes.
+        let mut code_file_nid_map: HashMap<String, i64> = HashMap::new();
+        let cf_items: Vec<(&String, &String)> = needed_code_files.iter().collect();
+        for batch in cf_items.chunks(200) {
+            let mut sql = String::from(
+                "INSERT INTO _hdb_graph_nodes (node_kind, source_ref, title, text) VALUES ",
+            );
+            let mut params: Vec<Value> = Vec::with_capacity(batch.len() * 3);
+            for (i, (cf_ref, code_path)) in batch.iter().enumerate() {
+                if i != 0 {
+                    sql.push_str(", ");
+                }
+                let b = params.len();
+                let title = std::path::Path::new(code_path.as_str())
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(code_path.as_str())
+                    .to_string();
+                sql.push_str(&format!("('CodeFile', ${}, ${}, ${})", b + 1, b + 2, b + 3));
+                params.push(Value::String((*cf_ref).clone()));
+                params.push(Value::String(title));
+                params.push(Value::String((*code_path).clone()));
+            }
+            sql.push_str(" RETURNING node_id");
+            let (_, returned) = db.execute_params_returning(&sql, &params)?;
+            for ((cf_ref, _), row) in batch.iter().zip(returned) {
+                if let Some(nid) = v_i64(row.values.first()) {
+                    code_file_nid_map.insert((*cf_ref).clone(), nid);
+                }
+            }
+        }
+
+        // Batch-insert REFERENCES_ARTIFACT, DOC_LINKS_TO, and RESOLVES_TO edges.
+        let mut edge_rows: Vec<(i64, i64, &'static str)> = Vec::new();
+        for (chunk_nid, art_ref) in ref_artifact_edges {
+            if let Some(&art_nid) = artifact_nid_map.get(&art_ref) {
+                edge_rows.push((chunk_nid, art_nid, "REFERENCES_ARTIFACT"));
+                stats.references_artifact_edges += 1;
+            }
+        }
+        for (from_nid, to_nid) in doc_link_edges {
+            edge_rows.push((from_nid, to_nid, "DOC_LINKS_TO"));
+            stats.doc_links_edges += 1;
+        }
+        for (art_ref, target_nid) in resolves_to_nids {
+            if let Some(&art_nid) = artifact_nid_map.get(&art_ref) {
+                edge_rows.push((art_nid, target_nid, "RESOLVES_TO"));
+                stats.resolves_to_edges += 1;
+            }
+        }
+        for (art_ref, cf_ref) in resolves_to_refs {
+            if let (Some(&art_nid), Some(&cf_nid)) = (
+                artifact_nid_map.get(&art_ref),
+                code_file_nid_map.get(&cf_ref),
+            ) {
+                edge_rows.push((art_nid, cf_nid, "RESOLVES_TO"));
+                stats.resolves_to_edges += 1;
+            }
+        }
+
+        for batch in edge_rows.chunks(250) {
+            let mut sql = String::from(
+                "INSERT INTO _hdb_graph_edges (from_node, to_node, edge_kind, weight) VALUES ",
+            );
+            let mut params: Vec<Value> = Vec::with_capacity(batch.len() * 3);
+            for (i, (from_id, to_id, kind)) in batch.iter().enumerate() {
+                if i != 0 {
+                    sql.push_str(", ");
+                }
+                let b = params.len();
+                sql.push_str(&format!("(${}, ${}, ${}, 1.0)", b + 1, b + 2, b + 3));
+                params.push(Value::Int8(*from_id));
+                params.push(Value::Int8(*to_id));
+                params.push(Value::String((*kind).to_string()));
+            }
+            db.execute_params(&sql, &params)?;
+        }
+
+        Ok(())
+    })();
+
+    if owned {
+        match res {
+            Ok(()) => db.commit()?,
+            Err(e) => {
+                let _ = db.rollback();
+                return Err(e);
+            }
+        }
+    } else {
+        res?;
+    }
+
+    Ok(stats)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

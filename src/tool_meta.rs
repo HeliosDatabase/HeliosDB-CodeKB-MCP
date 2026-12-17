@@ -36,8 +36,12 @@ pub const DESC_DOC_DRILL: &str = "Return the child text chunks of one documentat
 #[cfg(feature = "wrappers-semantic")]
 pub const DESC_SEMANTIC_FILTER: &str =
     "Rank indexed symbols by semantic similarity, with optional language, kind, and path filters.";
+pub const DESC_ATLAS: &str =
+    "Read pre-computed KB hub documents, shared artifacts, code hubs, and domain clusters.";
+pub const DESC_DOC_DRIFT: &str =
+    "Find docs referencing scripts or code modified after the document updated_at timestamp.";
 pub const DESC_GIT_SUMMARY: &str =
-    "Summarize structural symbol changes (added, removed, and moved) between two commits.";
+    "Summarize structural symbol changes (added, removed, and moved) between commits or branches.";
 pub const DESC_SYMBOL_CARD: &str =
     "Return one symbol's signature, short documentation, and a bounded list of callers and callees.";
 
@@ -161,6 +165,24 @@ const TOOLS: &[ToolMeta] = &[
         name: "helios_semantic_filter",
         title: "Semantic symbol filter",
         description: Some(DESC_SEMANTIC_FILTER),
+        read_only: true,
+        destructive: false,
+        idempotent: true,
+        schema: None,
+    },
+    ToolMeta {
+        name: "helios_atlas",
+        title: "Knowledge base atlas",
+        description: Some(DESC_ATLAS),
+        read_only: true,
+        destructive: false,
+        idempotent: true,
+        schema: None,
+    },
+    ToolMeta {
+        name: "helios_doc_drift",
+        title: "Detect documentation drift",
+        description: Some(DESC_DOC_DRIFT),
         read_only: true,
         destructive: false,
         idempotent: true,
@@ -641,7 +663,7 @@ fn branch_prop() -> JsonValue {
 
 fn as_of_schema() -> JsonValue {
     json!({
-        "description": "History point. The string now, or an object with now, commit, or timestamp. Omitted means the current snapshot.",
+        "description": "History point. The string now, or an object with now, commit, timestamp, or branch. Omitted means current.",
         "oneOf": [
             {
                 "type": "string",
@@ -675,6 +697,16 @@ fn as_of_schema() -> JsonValue {
                     "timestamp": {
                         "type": "string",
                         "description": "ISO-8601 timestamp to read."
+                    }
+                }
+            },
+            {
+                "type": "object",
+                "required": ["branch"],
+                "properties": {
+                    "branch": {
+                        "type": "string",
+                        "description": "Database branch name to read."
                     }
                 }
             }
@@ -1201,7 +1233,8 @@ fn schema_lsp_definition() -> JsonValue {
             "hint_kind": {
                 "type": "string",
                 "description": "Optional symbol kind, such as function or struct."
-            }
+            },
+            "branch": branch_prop()
         }
     })
 }
@@ -1214,7 +1247,8 @@ fn schema_lsp_references() -> JsonValue {
             "symbol_id": {
                 "type": "integer",
                 "description": "node_id of the symbol whose references are listed."
-            }
+            },
+            "branch": branch_prop()
         }
     })
 }
@@ -1238,7 +1272,8 @@ fn schema_lsp_call() -> JsonValue {
                 "type": "integer",
                 "default": 3,
                 "description": "Maximum traversal depth. Defaults to 3."
-            }
+            },
+            "branch": branch_prop()
         }
     })
 }
@@ -1251,7 +1286,8 @@ fn schema_lsp_hover() -> JsonValue {
             "symbol_id": {
                 "type": "integer",
                 "description": "node_id of the symbol to describe."
-            }
+            },
+            "branch": branch_prop()
         }
     })
 }
@@ -1269,7 +1305,8 @@ fn schema_lsp_document() -> JsonValue {
                 "type": "array",
                 "items": { "type": "string" },
                 "description": "Optional symbol kinds to keep, such as function or struct."
-            }
+            },
+            "branch": branch_prop()
         }
     })
 }
@@ -1286,7 +1323,8 @@ fn schema_lsp_rename_preview() -> JsonValue {
             "new_name": {
                 "type": "string",
                 "description": "Replacement identifier. Nothing is written."
-            }
+            },
+            "branch": branch_prop()
         }
     })
 }
@@ -1318,7 +1356,8 @@ fn schema_lsp_rename_apply() -> JsonValue {
                 "type": "boolean",
                 "default": true,
                 "description": "When true, skip rows whose content hash no longer matches. Defaults to true."
-            }
+            },
+            "branch": branch_prop()
         }
     })
 }
@@ -1334,7 +1373,8 @@ fn schema_lsp_references_diff() -> JsonValue {
                 "description": "node_id of the symbol whose references are compared."
             },
             "at_a": as_of_schema(),
-            "at_b": at_b
+            "at_b": at_b,
+            "branch": branch_prop()
         }
     })
 }
@@ -1350,7 +1390,8 @@ fn schema_lsp_body_diff() -> JsonValue {
                 "description": "node_id of the symbol whose signature is diffed."
             },
             "at_a": as_of_schema(),
-            "at_b": at_b
+            "at_b": at_b,
+            "branch": branch_prop()
         }
     })
 }
@@ -1366,7 +1407,8 @@ fn schema_ast_diff() -> JsonValue {
                 "description": "Repository path of the file to diff."
             },
             "at_a": as_of_schema(),
-            "at_b": at_b
+            "at_b": at_b,
+            "branch": branch_prop()
         }
     })
 }
@@ -1378,7 +1420,7 @@ fn schema_graphrag() -> JsonValue {
         "properties": {
             "seed_text": {
                 "type": "string",
-                "description": "Case-insensitive substring matched against node title and text."
+                "description": "Substring or BM25 query matched against node title and text."
             },
             "seed_kinds": {
                 "type": "array",
@@ -1405,7 +1447,18 @@ fn schema_graphrag() -> JsonValue {
                 "type": "integer",
                 "default": 50,
                 "description": "Maximum nodes to return. Defaults to 50."
-            }
+            },
+            "scoring": {
+                "type": "string",
+                "enum": ["substring", "bm25", "hybrid_rrf"],
+                "default": "substring",
+                "description": "Seed ranking mode: substring, bm25, or hybrid_rrf. Defaults to substring."
+            },
+            "max_chunks_per_doc": {
+                "type": "integer",
+                "description": "Optional per-document hit cap for diversity across docs."
+            },
+            "branch": branch_prop()
         }
     })
 }

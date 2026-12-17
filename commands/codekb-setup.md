@@ -18,11 +18,11 @@ If the binary is missing, offer the current crates.io install path first:
 cargo install heliosdb-codekb-mcp
 ```
 
-If the user has no Rust toolchain on Linux (`x86_64` / `aarch64`) or macOS (`arm64` / `x86_64`), offer the `v0.3.0` prebuilt binary downloaded to `~/.local/bin` and `chmod +x`:
+If the user has no Rust toolchain on Linux (`x86_64` / `aarch64`) or macOS (`arm64` / `x86_64`), offer the `v0.4.0` prebuilt binary downloaded to `~/.local/bin` and `chmod +x`:
 
 ```bash
 mkdir -p ~/.local/bin
-curl -L https://github.com/HeliosDatabase/HeliosDB-CodeKB-MCP/releases/download/v0.3.0/heliosdb-codekb-mcp-linux-x86_64 \
+curl -fsSL https://github.com/HeliosDatabase/HeliosDB-CodeKB-MCP/releases/download/v0.4.0/heliosdb-codekb-mcp-linux-x86_64 \
   -o ~/.local/bin/heliosdb-codekb-mcp
 chmod +x ~/.local/bin/heliosdb-codekb-mcp
 ```
@@ -48,7 +48,7 @@ Wait for the answer. Save as `MODE=compact|minimal|standard|full`. If the user p
 
 **Prompt the user verbatim:**
 
-> Enable in-process embeddings? One-time **~30 MB download** of the FastEmbedder model (BGE-Small-EN-V1.5, 384-dim) to `$XDG_CACHE_HOME/.fastembed_cache`.
+> Enable in-process embeddings? One-time **~30–120 MB download** of the FastEmbedder model (default `bge-small-en-v1.5`, or `--embed-model multilingual-e5-small` for non-English docs) to `$XDG_CACHE_HOME/heliosdb-codekb-mcp/models`.
 >
 > **Benefits:** lifts retrieval quality on paraphrase-style queries — "how does auth work" matches code/docs even when "auth" isn't the literal word in the symbol.
 > **Skip if:** you mostly do exact-name lookups (`grep`-style) or want the leanest install.

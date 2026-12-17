@@ -5,7 +5,9 @@ description: Show the KB state for the current project — config, ingest state,
 Run:
 
 ```bash
-heliosdb-codekb-mcp status --source "${CLAUDE_PROJECT_DIR}"
+heliosdb-codekb-mcp status --source "${CLAUDE_PROJECT_DIR}" [--branch main|auto]
+# Or inspect corpus hygiene, cache paths, and language/embedder fit:
+heliosdb-codekb-mcp doctor --source "${CLAUDE_PROJECT_DIR}" [--branch main|auto] --hygiene
 ```
 
 Interpret the output for the user:

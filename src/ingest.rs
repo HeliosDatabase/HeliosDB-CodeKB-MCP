@@ -21,7 +21,7 @@
 //! `--features docling` work routes scanned PDFs / images / audio
 //! through `db.graph_rag_ingest_pdf` etc.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -36,35 +36,26 @@ use heliosdb_nano::{EmbeddedDatabase, Value};
 use ignore::WalkBuilder;
 
 #[cfg(feature = "code-embed")]
-use heliosdb_nano::code_graph::embed::FastEmbedder;
+use crate::embedder::CodeKbEmbedder;
 
-/// Construct an in-process FastEmbedder and drive the engine's
-/// `code_index_with_embedder` directly, bypassing the
-/// HttpEmbedder-only construction path inside `db.code_index(opts)`.
-/// Lazily initialises the model on first call (~30 MB cache to
-/// `$XDG_CACHE_HOME/.fastembed_cache` once).
+/// Construct an in-process [`CodeKbEmbedder`] and drive `Nano 5.3.1`'s
+/// `code_index_with_embedder`. On `main`, `Nano 5.3.1` runs
+/// `ensure_body_vec_column` in autocommit mode automatically when
+/// `embedder.dimension()` is `Some(384)`. On non-main CoW branches,
+/// `ALTER TABLE ... ADD COLUMN IF NOT EXISTS body_vec` runs first if missing.
 #[cfg(feature = "code-embed")]
 fn run_code_index_with_inproc_embedder(
     db: &EmbeddedDatabase,
     opts: CodeIndexOptions,
+    embed_model: crate::embedder::EmbedModelPreset,
 ) -> heliosdb_nano::Result<CodeIndexStats> {
-    // Nano 5.0 stages transactional ALTER TABLEs in DdlJournal, so
-    // `ensure_body_vec_column` inside `code_index_with_embedder`'s chunk
-    // transaction isn't immediately visible to `catalog.get_table_schema`.
-    // Bootstrap `_hdb_code_*` and add `body_vec VECTOR(384)` in autocommit
-    // mode beforehand so the schema already has 13 columns.
-    let mut bootstrap_opts = CodeIndexOptions::for_table(&opts.source_table);
-    bootstrap_opts.only_paths = Some(Vec::new());
-    let _ = heliosdb_nano::code_graph::storage::code_index_with_embedder(
-        db,
-        bootstrap_opts,
-        Box::new(heliosdb_nano::code_graph::embed::NoopEmbedder),
-    );
-    heliosdb_nano::sql::dict::reserved::engine_ddl(|| {
-        db.execute("ALTER TABLE _hdb_code_symbols ADD COLUMN IF NOT EXISTS body_vec VECTOR(384)")
-    })?;
+    if db.current_branch() != "main" {
+        let _ = db
+            .execute("ALTER TABLE _hdb_code_symbols ADD COLUMN IF NOT EXISTS body_vec VECTOR(384)");
+    }
 
-    let embedder = FastEmbedder::try_default()?;
+    let embedder = CodeKbEmbedder::try_new(embed_model)
+        .map_err(|e| heliosdb_nano::Error::query_execution(format!("init embedder: {e}")))?;
     let stats =
         heliosdb_nano::code_graph::storage::code_index_with_embedder(db, opts, Box::new(embedder))?;
     // Unlike `db.code_index(opts)`, `code_index_with_embedder` does not
@@ -79,6 +70,7 @@ fn run_code_index_with_inproc_embedder(
 fn run_code_index_with_inproc_embedder(
     _db: &EmbeddedDatabase,
     _opts: CodeIndexOptions,
+    _embed_model: crate::embedder::EmbedModelPreset,
 ) -> heliosdb_nano::Result<CodeIndexStats> {
     Err(heliosdb_nano::Error::storage(
         "--with-embeddings requires building heliosdb-codekb-mcp with the `code-embed` feature",
@@ -190,6 +182,10 @@ impl VectorCompression {
     }
 }
 
+/// Default byte cap above which structured data blobs (`.json`, `.jsonl`,
+/// `.csv`, etc.) are skipped during walk unless `--include-data-files` is set.
+pub const DEFAULT_MAX_DATA_FILE_BYTES: u64 = 65_536;
+
 #[derive(Debug, Clone)]
 pub struct IngestOptions {
     pub source_root: PathBuf,
@@ -211,14 +207,15 @@ pub struct IngestOptions {
     /// `WalSyncModeConfig::Async` for 10–100× throughput, accepting
     /// that a crash mid-ingest may corrupt the regenerable index.
     pub durable_writes: bool,
-    /// When true, populate `body_vec` on `_hdb_code_symbols` using
-    /// the in-process FastEmbedder (BGE-Small-EN-V1.5, 384-dim).
-    /// Lifts `helios_graphrag_search` quality for paraphrase-style
-    /// queries. Adds engine-side embedding cost during the write
-    /// phase; today (post-batched-drain) the budget probably fits
-    /// but the bench result is the source of truth — see
-    /// ROADMAP.md Tier 0.
+    /// When true, populate `body_vec` on `_hdb_code_symbols` and build
+    /// the persistent `DocChunk` vector index using the selected preset.
     pub with_embeddings: bool,
+    /// Embedding model preset (`bge-small-en-v1.5`, `multilingual-e5-small`, etc.).
+    pub embed_model: crate::embedder::EmbedModelPreset,
+    /// When true, ingest lockfiles and large `.json`/`.jsonl`/`.csv`/`.xml` blobs.
+    pub include_data_files: bool,
+    /// Byte threshold above which data files are skipped when `include_data_files == false`.
+    pub max_data_file_bytes: u64,
     /// When true, the binary's parent invocation runs the fast pass
     /// synchronously (no embeddings) and then spawns a detached child
     /// to do the embedding pass. The user gets back control after
@@ -244,6 +241,15 @@ pub struct IngestOptions {
     pub only_paths: Option<Vec<String>>,
     /// Compression mode for the persistent symbol HNSW index (`auto|pq|none`).
     pub vector_compression: VectorCompression,
+    /// Optional target Nano CoW branch (`None` / `"main"` / `"auto"` / branch name).
+    pub branch: Option<String>,
+    /// Parent branch when creating or resetting a non-main CoW branch (defaults to `"main"`).
+    pub from_branch: Option<String>,
+    /// Drop and recreate the non-main CoW branch before applying updates.
+    pub reset_branch: bool,
+    /// Whether this KB is a multi-repo `--mode hybrid` aggregate (enables
+    /// cross-repo provenance protection during prunes).
+    pub is_hybrid_kb: bool,
     /// Phase 2 — opt-in LLM distillation pass. `Some(opts)` triggers
     /// `crate::distill::build_llm_summaries` after the heuristic
     /// distill phase. `None` runs heuristic-only Phase 1 distill.
@@ -252,6 +258,7 @@ pub struct IngestOptions {
 
 #[derive(Debug, Default)]
 pub struct IngestSummary {
+    pub branch: String,
     pub files_seen: u64,
     pub code_upserts: u64,
     pub doc_upserts: u64,
@@ -259,6 +266,7 @@ pub struct IngestSummary {
     pub binary_upserts: u64,
     pub files_pruned: u64,
     pub skipped: u64,
+    pub skipped_data_blobs: u64,
     pub read_errors: u64,
     /// First MAX_ERROR_SAMPLES failure paths + reasons.  Empty when
     /// no errors happened.
@@ -268,9 +276,11 @@ pub struct IngestSummary {
     #[cfg(feature = "wrappers-semantic")]
     pub semantic_index: Option<crate::semantic_index::SemanticIndexStats>,
     pub docs: Option<DocStats>,
-    /// Stats from the second `graph_rag_ingest_docs` pass over
-    /// `docs_md` with `ChunkStrategy::Headings`.
+    /// Stats from Markdown frontmatter + breadcrumb projection (`DocSection` + `DocChunk`).
     pub docs_md: Option<DocStats>,
+    pub artifacts_linked: u64,
+    pub doc_links_added: u64,
+    pub doc_vectors_indexed: usize,
     /// Stats from the post-ingest entity linker (text→symbol
     /// `MENTIONS` edges via `link_exact_qualified`).
     pub links: Option<LinkerStats>,
@@ -340,6 +350,7 @@ fn classify(path: &Path) -> Class<'static> {
         "js" | "mjs" | "cjs" => Class::Code("javascript"),
         "go" => Class::Code("go"),
         "sql" => Class::Code("sql"),
+        "bash" | "sh" | "zsh" => Class::Code("bash"),
         "md" | "markdown" => Class::CodeAndDoc("markdown"),
         // Notebook — special-cased extractor (see `extract_ipynb`).
         "ipynb" => Class::Notebook,
@@ -347,9 +358,9 @@ fn classify(path: &Path) -> Class<'static> {
         // fall back to text retrieval.
         "graphql" | "gql" => Class::Text, // schema text — searchable
         "proto" | "thrift" => Class::Text, // IDL — searchable
-        // Text class — flat retrieval via graph_rag_ingest_docs.
+        // Text class — flat retrieval via graph_rag_ingest_docs + provenance for ops configs.
         "txt" | "rst" | "tex" | "org" | "log" | "toml" | "yaml" | "yml" | "json" | "ini"
-        | "cfg" => Class::Text,
+        | "cfg" | "conf" | "env" | "properties" | "ps1" | "tf" | "hcl" | "service" => Class::Text,
         "pdf" => Class::Pdf,
         "docx" => Class::Docx,
         "xlsx" | "xlsm" => Class::Xlsx,
@@ -357,9 +368,66 @@ fn classify(path: &Path) -> Class<'static> {
     }
 }
 
+fn table_exists(db: &EmbeddedDatabase, table: &str) -> bool {
+    db.query(&format!("SELECT 1 FROM {table} LIMIT 1"), &[])
+        .is_ok()
+}
+
+fn bootstrap_base_tables_on_main(db: &EmbeddedDatabase) -> Result<()> {
+    ensure_tables(db)?;
+    if !table_exists(db, "_hdb_code_files") {
+        let mut bootstrap_opts = CodeIndexOptions::for_table(SOURCE_TABLE);
+        bootstrap_opts.only_paths = Some(Vec::new());
+        let _ = db.code_index(bootstrap_opts);
+    }
+    if !table_exists(db, "_hdb_graph_nodes") {
+        let _ = heliosdb_nano::graph_rag::schema::ensure_tables(db);
+    }
+    let _ = crate::distill::ensure_tables(db);
+    let _ = crate::distill::ensure_atlas_table(db);
+    Ok(())
+}
+
 pub fn ingest(db: &EmbeddedDatabase, opts: IngestOptions) -> Result<IngestSummary> {
+    let target_branch =
+        crate::kb::resolve_branch_arg(opts.branch.as_deref(), Some(&opts.source_root))?;
+    let parent_branch =
+        crate::kb::sanitize_branch_name(opts.from_branch.as_deref().unwrap_or("main"))?;
+
+    if target_branch == "main" {
+        return ingest_on_active_branch(db, opts);
+    }
+
+    // Bootstrap shared base tables & secondary indexes on `main` BEFORE creating
+    // or branching into a CoW overlay (secondary CREATE INDEX is main-only).
+    bootstrap_base_tables_on_main(db)?;
+
+    if opts.reset_branch {
+        let _ = db.drop_branch(&target_branch);
+        #[cfg(feature = "wrappers-semantic")]
+        crate::semantic_index::drop_branch_vector_indexes(db, &target_branch);
+    }
+
+    db.execute(&format!(
+        "CREATE BRANCH IF NOT EXISTS {target_branch} FROM {parent_branch}"
+    ))
+    .with_context(|| format!("create CoW branch `{target_branch}` from `{parent_branch}`"))?;
+
+    let mut summary = crate::kb::with_branch_scope(db, Some(&target_branch), || {
+        ingest_on_active_branch(db, opts)
+    })?;
+    summary.branch = target_branch;
+    Ok(summary)
+}
+
+fn ingest_on_active_branch(db: &EmbeddedDatabase, opts: IngestOptions) -> Result<IngestSummary> {
     let started = Instant::now();
-    let mut summary = IngestSummary::default();
+    let active_branch = db.current_branch();
+    let is_main_branch = active_branch == "main";
+    let mut summary = IngestSummary {
+        branch: active_branch,
+        ..Default::default()
+    };
 
     if opts.with_embeddings && !cfg!(feature = "code-embed") {
         anyhow::bail!(
@@ -368,15 +436,17 @@ pub fn ingest(db: &EmbeddedDatabase, opts: IngestOptions) -> Result<IngestSummar
     }
 
     ensure_tables(db)?;
+    let _ = crate::embedder::save_kb_embed_model(db, opts.embed_model);
 
-    // Resume-on-interrupt checkpoint — if a previous run left a
-    // checkpoint file behind, skip the phases that already
-    // completed.  Per-file resume *within* the code_index phase is
-    // handled by the engine's content-hash gate; the plugin only
-    // gates which top-level phases run.
-    let prior = crate::checkpoint::read(&opts.kb_dir)?;
+    // Resume-on-interrupt checkpoint — scoped to `main` so branch delta overlays
+    // never interfere with `main`'s checkpoint state.
+    let prior = if is_main_branch {
+        crate::checkpoint::read(&opts.kb_dir)?
+    } else {
+        None
+    };
     let resume_from = prior.as_ref().map(|cp| cp.phase);
-    let source_root_str = opts.source_root.to_string_lossy().into_owned();
+    let source_root_str = canonical_root_key(&opts.source_root);
     if let Some(ref cp) = prior {
         eprintln!(
             "ingest: resuming from interrupted run (left at phase = {:?}, started {} s ago)",
@@ -443,16 +513,24 @@ pub fn ingest(db: &EmbeddedDatabase, opts: IngestOptions) -> Result<IngestSummar
             } else {
                 // Mark walk in-flight before touching disk so a kill
                 // during the walk leaves a checkpoint to resume from.
-                crate::checkpoint::begin(
-                    &opts.kb_dir,
-                    &source_root_str,
-                    crate::checkpoint::Phase::Walk,
-                )?;
+                if is_main_branch {
+                    crate::checkpoint::begin(
+                        &opts.kb_dir,
+                        &source_root_str,
+                        crate::checkpoint::Phase::Walk,
+                    )?;
+                }
                 let txn = TxnGuard::begin(db)?;
                 let walk_result = walk_and_upsert(db, &opts, &mut summary);
                 match walk_result {
                     Ok(seen) => {
-                        let prune_res = prune_after_full_walk(db, &seen, &mut summary);
+                        let prune_res = prune_after_full_walk(
+                            db,
+                            &source_root_str,
+                            opts.is_hybrid_kb,
+                            &seen,
+                            &mut summary,
+                        );
                         match prune_res {
                             Ok(pruned) => {
                                 txn.commit()?;
@@ -503,7 +581,7 @@ pub fn ingest(db: &EmbeddedDatabase, opts: IngestOptions) -> Result<IngestSummar
     } else if skip_code_index_for_resume {
         eprintln!("ingest phase: code-graph skipped (resume past CodeIndex)");
     } else if has_targeted_code_work {
-        if !is_quality_child {
+        if !is_quality_child && is_main_branch {
             crate::checkpoint::advance(
                 &opts.kb_dir,
                 &source_root_str,
@@ -549,20 +627,9 @@ pub fn ingest(db: &EmbeddedDatabase, opts: IngestOptions) -> Result<IngestSummar
                 fk_mode.unwrap_or("engine-default")
             );
         }
-        // Workaround for Nano 5.0 `code_graph`: its `force_reparse` path runs
-        // `TRUNCATE {tbl}` one table at a time without `CASCADE`, which fails
-        // silently on FK RESTRICT (`_hdb_code_symbols` referencing
-        // `_hdb_code_files`) and then calls `stored.clear()`, causing a
-        // duplicate-key error on `_hdb_code_files_unique`. Truncate with
-        // `CASCADE` up front while tables are unlocked in autocommit mode.
-        if opts.force_reparse && cio.only_paths.is_none() {
-            let _ = heliosdb_nano::sql::dict::reserved::engine_ddl(|| {
-                db.execute("TRUNCATE _hdb_code_files CASCADE")
-            });
-        }
 
         let result = if opts.with_embeddings {
-            run_code_index_with_inproc_embedder(db, cio)
+            run_code_index_with_inproc_embedder(db, cio, opts.embed_model)
         } else {
             db.code_index(cio)
         };
@@ -617,18 +684,22 @@ pub fn ingest(db: &EmbeddedDatabase, opts: IngestOptions) -> Result<IngestSummar
         }
     }
 
-    // Step 3: run the graph-rag doc ingester + entity linker (skipped on
-    // the background-quality child since the parent already built them,
-    // and skipped when resuming directly at Phase::Distill).
+    // Step 3: run the graph-rag doc ingester (row docs + breadcrumb Markdown)
+    // and entity / artifact / doc-link passes.
     let has_row_docs = summary.doc_upserts + summary.binary_upserts > 0;
     let has_md_docs = summary.md_doc_upserts > 0;
     let skip_graphrag_for_resume = matches!(resume_from, Some(crate::checkpoint::Phase::Distill));
+    #[allow(unused_variables, unused_assignments)]
+    let mut md_docs_updated_count: u64 = 0;
+
     if !is_quality_child && !skip_graphrag_for_resume && (has_row_docs || has_md_docs) {
-        crate::checkpoint::advance(
-            &opts.kb_dir,
-            &source_root_str,
-            crate::checkpoint::Phase::GraphRag,
-        )?;
+        if is_main_branch {
+            crate::checkpoint::advance(
+                &opts.kb_dir,
+                &source_root_str,
+                crate::checkpoint::Phase::GraphRag,
+            )?;
+        }
         eprintln!(
             "ingest phase: starting graph-rag doc projection ({} row-mode + {} heading-mode docs)",
             summary.doc_upserts + summary.binary_upserts,
@@ -642,6 +713,7 @@ pub fn ingest(db: &EmbeddedDatabase, opts: IngestOptions) -> Result<IngestSummar
                 text_col: "content".to_string(),
                 title_col: None,
                 chunk_by: ChunkStrategy::Row,
+                ..Default::default()
             };
             match db.graph_rag_ingest_docs(&opts2) {
                 Ok(s) => summary.docs = Some(s),
@@ -652,18 +724,32 @@ pub fn ingest(db: &EmbeddedDatabase, opts: IngestOptions) -> Result<IngestSummar
             }
         }
         if has_md_docs {
-            let opts_md = IngestDocsOptions {
-                source_table: DOCS_MD_TABLE.to_string(),
-                id_col: "path".to_string(),
-                text_col: "content".to_string(),
-                title_col: None,
-                chunk_by: ChunkStrategy::Headings,
-            };
-            match db.graph_rag_ingest_docs(&opts_md) {
-                Ok(s) => summary.docs_md = Some(s),
+            match load_markdown_rows(db) {
+                Ok(md_rows) => {
+                    match crate::frontmatter::project_markdown_docs_bulk(
+                        db,
+                        &source_root_str,
+                        opts.embed_model.as_str(),
+                        &md_rows,
+                    ) {
+                        Ok(md_stats) => {
+                            md_docs_updated_count = md_stats.docs_updated;
+                            summary.docs_md = Some(DocStats {
+                                nodes_added: md_stats.sections_inserted + md_stats.chunks_inserted,
+                                edges_added: md_stats.chunks_inserted,
+                                rows_seen: md_stats.docs_seen,
+                                rows_skipped: md_stats.docs_skipped_unchanged,
+                            });
+                        }
+                        Err(e) => {
+                            eprintln!("ingest warning: project_markdown_docs_bulk failed: {e}");
+                            tracing::warn!("project_markdown_docs_bulk failed: {e}");
+                        }
+                    }
+                }
                 Err(e) => {
-                    eprintln!("ingest warning: graph_rag_ingest_docs(headings) failed: {e}");
-                    tracing::warn!("graph_rag_ingest_docs(headings) failed: {e}");
+                    eprintln!("ingest warning: load_markdown_rows failed: {e}");
+                    tracing::warn!("load_markdown_rows failed: {e}");
                 }
             }
         }
@@ -671,13 +757,18 @@ pub fn ingest(db: &EmbeddedDatabase, opts: IngestOptions) -> Result<IngestSummar
             "ingest phase: graph-rag done in {:.1} s",
             docs_started.elapsed().as_secs_f64()
         );
+    }
 
-        // Step 3b: entity linker — emit `MENTIONS` edges from
-        // doc/email/issue text nodes to `_hdb_code_symbols`.
-        if opts.skip_linker {
-            eprintln!("ingest phase: linker skipped (--skip-linker)");
-        } else {
-            let link_started = Instant::now();
+    // Step 3b: entity linker (text->symbol MENTIONS) + virtual artifact / doc-link linker.
+    // Runs on mixed/hybrid repos even if only code files or only docs updated in this pass.
+    let graph_nodes_present = table_row_count(db, "_hdb_graph_nodes") > 0;
+    if !is_quality_child
+        && !skip_graphrag_for_resume
+        && !opts.skip_linker
+        && (has_row_docs || has_md_docs || summary.code_upserts > 0 || graph_nodes_present)
+    {
+        let link_started = Instant::now();
+        if has_row_docs || has_md_docs {
             match crate::linker::link_mentions_bulk(db) {
                 Ok(stats) => {
                     eprintln!(
@@ -693,6 +784,66 @@ pub fn ingest(db: &EmbeddedDatabase, opts: IngestOptions) -> Result<IngestSummar
                 }
             }
         }
+        match crate::linker::link_artifacts_and_docs_bulk(db) {
+            Ok(astats) => {
+                summary.artifacts_linked = astats.artifact_nodes;
+                summary.doc_links_added = astats.doc_links_edges;
+                if astats.artifact_nodes > 0 || astats.doc_links_edges > 0 {
+                    eprintln!(
+                        "ingest phase: artifact/doc linker — {} Artifact nodes, {} refs, {} doc links, {} resolved targets",
+                        astats.artifact_nodes,
+                        astats.references_artifact_edges,
+                        astats.doc_links_edges,
+                        astats.resolves_to_edges
+                    );
+                }
+            }
+            Err(e) => {
+                eprintln!("ingest warning: link_artifacts_and_docs_bulk failed: {e}");
+                tracing::warn!("link_artifacts_and_docs_bulk failed: {e}");
+            }
+        }
+    }
+
+    // Step 3b+: persistent DocChunk PQ-HNSW vector index (`0xC0DE_0002`)
+    #[cfg(not(all(feature = "wrappers-semantic", feature = "code-embed")))]
+    let _ = md_docs_updated_count;
+    #[cfg(all(feature = "wrappers-semantic", feature = "code-embed"))]
+    if !is_quality_child && !skip_graphrag_for_resume && opts.with_embeddings {
+        let doc_vec_index_id =
+            crate::semantic_index::doc_chunk_vec_index_id_for_branch(&db.current_branch());
+        let needs_doc_vecs = md_docs_updated_count > 0
+            || table_row_count(db, "_hdb_graph_nodes") > 0
+                && !heliosdb_nano::vector::PersistentVectorIndex::exists(
+                    db.storage.db().as_ref(),
+                    doc_vec_index_id,
+                )
+                .unwrap_or(false);
+        if needs_doc_vecs {
+            match CodeKbEmbedder::try_new(opts.embed_model) {
+                Ok(embedder) => match crate::semantic_index::build_doc_chunk_vector_index(
+                    db,
+                    opts.vector_compression,
+                    &embedder,
+                ) {
+                    Ok(Some(vstats)) => {
+                        summary.doc_vectors_indexed = vstats.vectors;
+                        eprintln!(
+                            "ingest phase: DocChunk vector index done — {} vectors (dim={}, pq={})",
+                            vstats.vectors, vstats.dimension, vstats.pq_active
+                        );
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        eprintln!("ingest warning: build_doc_chunk_vector_index failed: {e}");
+                        tracing::warn!("build_doc_chunk_vector_index failed: {e}");
+                    }
+                },
+                Err(e) => {
+                    eprintln!("ingest warning: init embedder for DocChunk index failed: {e}");
+                }
+            }
+        }
     }
 
     // Step 3c — pre-distillation (Layer 3). Runs unconditionally for
@@ -702,11 +853,13 @@ pub fn ingest(db: &EmbeddedDatabase, opts: IngestOptions) -> Result<IngestSummar
             || src_pruned > 0
             || table_row_count(db, "_hdb_code_symbols") > 0);
     if !is_quality_child && has_code_symbols {
-        crate::checkpoint::advance(
-            &opts.kb_dir,
-            &source_root_str,
-            crate::checkpoint::Phase::Distill,
-        )?;
+        if is_main_branch {
+            crate::checkpoint::advance(
+                &opts.kb_dir,
+                &source_root_str,
+                crate::checkpoint::Phase::Distill,
+            )?;
+        }
         let distill_started = Instant::now();
         // Order matters: symbol cards first (PageRank's per-symbol
         // doc1l projection wants them already in place for the
@@ -782,10 +935,18 @@ pub fn ingest(db: &EmbeddedDatabase, opts: IngestOptions) -> Result<IngestSummar
         }
     }
 
-    // All phases done — clear the resume checkpoint so the next
-    // ingest doesn't think it's resuming. Quality-child path
-    // doesn't own the checkpoint (parent does), so leave it alone.
+    // Unified PageRank KB Atlas runs on prose-only, code-only, and hybrid KBs alike.
     if !is_quality_child {
+        if let Err(e) = crate::distill::build_kb_atlas(db) {
+            eprintln!("ingest warning: distill::build_kb_atlas failed: {e}");
+            tracing::warn!("distill::build_kb_atlas failed: {e}");
+        }
+    }
+
+    // All phases done — clear the resume checkpoint so the next
+    // ingest doesn't think it's resuming. Quality-child path and non-main
+    // branch overlays do not own `main`'s checkpoint.
+    if !is_quality_child && is_main_branch {
         let _ = crate::checkpoint::clear(&opts.kb_dir);
     }
 
@@ -793,11 +954,30 @@ pub fn ingest(db: &EmbeddedDatabase, opts: IngestOptions) -> Result<IngestSummar
     Ok(summary)
 }
 
+#[derive(Clone)]
+struct ProvenanceRecord {
+    rel_path: String,
+    file_kind: &'static str,
+    last_commit_epoch: Option<i64>,
+    content_hash: String,
+}
+
 #[derive(Default)]
 struct SeenPaths {
     src: HashSet<String>,
     docs: HashSet<String>,
     md: HashSet<String>,
+    provenance: Vec<ProvenanceRecord>,
+}
+
+impl SeenPaths {
+    fn all_walked(&self) -> HashSet<String> {
+        let mut all = HashSet::with_capacity(self.src.len() + self.docs.len() + self.md.len());
+        all.extend(self.src.iter().cloned());
+        all.extend(self.docs.iter().cloned());
+        all.extend(self.md.iter().cloned());
+        all
+    }
 }
 
 struct PruneOutcome {
@@ -891,15 +1071,28 @@ fn prune_stale_table(
 
 fn prune_after_full_walk(
     db: &EmbeddedDatabase,
+    repo_root: &str,
+    is_hybrid_kb: bool,
     seen: &SeenPaths,
     summary: &mut IngestSummary,
 ) -> Result<PruneOutcome> {
-    let stale_src = prune_stale_table(db, SOURCE_TABLE, &seen.src)?;
+    let all_walked = seen.all_walked();
+    let other_repo_paths = load_other_repo_provenance_paths(db, repo_root, is_hybrid_kb);
+    let _ = prune_repo_provenance(db, repo_root, &all_walked);
+
+    let mut keep_src = seen.src.clone();
+    keep_src.extend(other_repo_paths.iter().cloned());
+    let mut keep_docs = seen.docs.clone();
+    keep_docs.extend(other_repo_paths.iter().cloned());
+    let mut keep_md = seen.md.clone();
+    keep_md.extend(other_repo_paths.iter().cloned());
+
+    let stale_src = prune_stale_table(db, SOURCE_TABLE, &keep_src)?;
     for p in &stale_src {
         let _ = delete_path_from_table(db, "_hdb_plugin_repomap_cards", p);
     }
-    let mut stale_docs = prune_stale_table(db, DOCS_TABLE, &seen.docs)?;
-    let stale_md = prune_stale_table(db, DOCS_MD_TABLE, &seen.md)?;
+    let mut stale_docs = prune_stale_table(db, DOCS_TABLE, &keep_docs)?;
+    let stale_md = prune_stale_table(db, DOCS_MD_TABLE, &keep_md)?;
     stale_docs.extend(stale_md);
 
     let total_pruned = (stale_src.len() + stale_docs.len()) as u64;
@@ -955,6 +1148,12 @@ fn prune_doc_graph_nodes(db: &EmbeddedDatabase, doc_paths: &[String]) -> Result<
             "DELETE FROM _hdb_graph_nodes WHERE node_id IN ({csv})"
         ));
     }
+    for rel in doc_paths {
+        let _ = db.execute_params(
+            "DELETE FROM _hdb_plugin_doc_meta WHERE rel_path = $1",
+            &[Value::String(rel.clone())],
+        );
+    }
     Ok(())
 }
 
@@ -964,6 +1163,9 @@ fn upsert_only_paths(
     rel_paths: &[String],
     summary: &mut IngestSummary,
 ) -> Result<OnlyPathsOutcome> {
+    let repo_root_key = canonical_root_key(&opts.source_root);
+    let other_repo_paths = load_other_repo_provenance_paths(db, &repo_root_key, opts.is_hybrid_kb);
+    let git_epochs = git_commit_epochs(&opts.source_root);
     let linguist_skip = load_linguist_generated_globset(&opts.source_root);
     let mut seen = SeenPaths::default();
     let mut src_paths: Vec<String> = Vec::new();
@@ -974,6 +1176,16 @@ fn upsert_only_paths(
         let abs = opts.source_root.join(rel);
         let skip_or_missing = is_skipped_rel_path(rel) || !abs.is_file();
         if skip_or_missing {
+            let _ = db.execute_params(
+                "DELETE FROM _hdb_plugin_file_provenance WHERE repo_root = $1 AND rel_path = $2",
+                &[
+                    Value::String(repo_root_key.clone()),
+                    Value::String(rel.clone()),
+                ],
+            );
+            if other_repo_paths.contains(rel) {
+                continue;
+            }
             let removed_src = delete_path_from_table(db, SOURCE_TABLE, rel)?;
             let removed_doc = delete_path_from_table(db, DOCS_TABLE, rel)?;
             let removed_md = delete_path_from_table(db, DOCS_MD_TABLE, rel)?;
@@ -1000,6 +1212,11 @@ fn upsert_only_paths(
                 continue;
             }
         };
+        if should_skip_data_blob(&abs, meta.len(), opts) {
+            summary.skipped += 1;
+            summary.skipped_data_blobs += 1;
+            continue;
+        }
         if meta.len() > MAX_FILE_BYTES {
             summary.skipped += 1;
             continue;
@@ -1041,6 +1258,7 @@ fn upsert_only_paths(
             rel,
             class,
             linguist_skip.as_ref(),
+            &git_epochs,
             summary,
             &mut seen,
         )?;
@@ -1048,6 +1266,8 @@ fn upsert_only_paths(
             src_paths.push(rel.clone());
         }
     }
+
+    upsert_provenance_records(db, &repo_root_key, &seen.provenance)?;
 
     Ok(OnlyPathsOutcome {
         src_pruned,
@@ -1063,11 +1283,15 @@ fn walk_and_upsert(
     opts: &IngestOptions,
     summary: &mut IngestSummary,
 ) -> Result<SeenPaths> {
+    let repo_root_key = canonical_root_key(&opts.source_root);
+    let git_epochs = git_commit_epochs(&opts.source_root);
     let walker = WalkBuilder::new(&opts.source_root)
         .hidden(true) // skip dot-files / dot-dirs (incl. .git, .helios-kb)
+        .require_git(false) // honour .gitignore even in non-git exports
         .git_ignore(true) // honour .gitignore
         .git_global(true) // honour ~/.config/git/ignore
         .git_exclude(true)
+        .add_custom_ignore_filename(".heliosignore")
         .filter_entry(|entry| {
             // ripgrep parity: skip well-known build / vendor dirs even
             // when there's no .git (so .gitignore wouldn't catch them).
@@ -1140,6 +1364,11 @@ fn walk_and_upsert(
                 continue;
             }
         };
+        if should_skip_data_blob(path, meta.len(), opts) {
+            summary.skipped += 1;
+            summary.skipped_data_blobs += 1;
+            continue;
+        }
         if meta.len() > MAX_FILE_BYTES {
             summary.skipped += 1;
             continue;
@@ -1154,10 +1383,12 @@ fn walk_and_upsert(
             &rel,
             class,
             linguist_skip.as_ref(),
+            &git_epochs,
             summary,
             &mut seen,
         )?;
     }
+    upsert_provenance_records(db, &repo_root_key, &seen.provenance)?;
     Ok(seen)
 }
 
@@ -1169,6 +1400,7 @@ fn ingest_single_file(
     rel: &str,
     class: Class<'static>,
     linguist_skip: Option<&GlobSet>,
+    git_epochs: &HashMap<String, i64>,
     summary: &mut IngestSummary,
     seen: &mut SeenPaths,
 ) -> Result<()> {
@@ -1191,12 +1423,25 @@ fn ingest_single_file(
         return Ok(());
     }
 
+    let epoch_for_file = || {
+        git_epochs
+            .get(rel)
+            .copied()
+            .or_else(|| file_mtime_epoch(path))
+    };
+
     match class {
         Class::Code(lang) => match read_utf8_text(path) {
             Ok(Some(content)) => {
                 upsert_src(db, rel, &content, lang)?;
                 summary.code_upserts += 1;
                 seen.src.insert(rel.to_string());
+                seen.provenance.push(ProvenanceRecord {
+                    rel_path: rel.to_string(),
+                    file_kind: "code",
+                    last_commit_epoch: epoch_for_file(),
+                    content_hash: crate::distill::blake_hex(&content),
+                });
             }
             Ok(None) => summary.skipped += 1,
             Err(e) => record_read_error(summary, path, &e.to_string()),
@@ -1209,6 +1454,12 @@ fn ingest_single_file(
                 summary.md_doc_upserts += 1;
                 seen.src.insert(rel.to_string());
                 seen.md.insert(rel.to_string());
+                seen.provenance.push(ProvenanceRecord {
+                    rel_path: rel.to_string(),
+                    file_kind: "markdown",
+                    last_commit_epoch: epoch_for_file(),
+                    content_hash: crate::distill::blake_hex(&content),
+                });
             }
             Ok(None) => summary.skipped += 1,
             Err(e) => record_read_error(summary, path, &e.to_string()),
@@ -1218,6 +1469,12 @@ fn ingest_single_file(
                 upsert_doc(db, rel, &content, "text")?;
                 summary.doc_upserts += 1;
                 seen.docs.insert(rel.to_string());
+                seen.provenance.push(ProvenanceRecord {
+                    rel_path: rel.to_string(),
+                    file_kind: "text",
+                    last_commit_epoch: epoch_for_file(),
+                    content_hash: crate::distill::blake_hex(&content),
+                });
             }
             Ok(None) => summary.skipped += 1,
             Err(e) => record_read_error(summary, path, &e.to_string()),
@@ -1227,6 +1484,12 @@ fn ingest_single_file(
                 upsert_src(db, rel, &src_text, lang)?;
                 summary.code_upserts += 1;
                 seen.src.insert(rel.to_string());
+                seen.provenance.push(ProvenanceRecord {
+                    rel_path: rel.to_string(),
+                    file_kind: "code",
+                    last_commit_epoch: epoch_for_file(),
+                    content_hash: crate::distill::blake_hex(&src_text),
+                });
             }
             Ok(_) => record_read_error(summary, path, "notebook had no code cells"),
             Err(e) => record_read_error(summary, path, &e.to_string()),
@@ -1332,6 +1595,201 @@ fn ensure_tables(db: &EmbeddedDatabase) -> Result<()> {
         )",
     )
     .context("create docs_md table")?;
+    db.execute(
+        "CREATE TABLE IF NOT EXISTS _hdb_plugin_file_provenance (
+            repo_root         TEXT NOT NULL,
+            rel_path          TEXT NOT NULL,
+            file_kind         TEXT NOT NULL,
+            last_commit_epoch BIGINT,
+            content_hash      TEXT NOT NULL,
+            PRIMARY KEY (repo_root, rel_path)
+        )",
+    )
+    .context("create _hdb_plugin_file_provenance table")?;
+    crate::embedder::ensure_kb_meta_table(db)?;
+    crate::frontmatter::ensure_doc_meta_table(db)?;
+    Ok(())
+}
+
+fn canonical_root_key(root: &Path) -> String {
+    if let Some(common_root) = crate::kb::resolve_git_common_repo_root(root) {
+        return common_root.to_string_lossy().into_owned();
+    }
+    std::fs::canonicalize(root)
+        .unwrap_or_else(|_| root.to_path_buf())
+        .to_string_lossy()
+        .into_owned()
+}
+
+fn load_markdown_rows(db: &EmbeddedDatabase) -> Result<Vec<(String, String)>> {
+    let rows = db.query("SELECT path, content FROM docs_md ORDER BY path ASC", &[])?;
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        if let (Some(Value::String(p)), Some(Value::String(c))) =
+            (row.values.first(), row.values.get(1))
+        {
+            out.push((p.clone(), c.clone()));
+        }
+    }
+    Ok(out)
+}
+
+fn is_lockfile_name(name: &str) -> bool {
+    matches!(
+        name,
+        "Cargo.lock"
+            | "package-lock.json"
+            | "pnpm-lock.yaml"
+            | "yarn.lock"
+            | "poetry.lock"
+            | "uv.lock"
+            | "Gemfile.lock"
+            | "composer.lock"
+            | "go.sum"
+            | "flake.lock"
+            | "Pipfile.lock"
+            | "shrinkwrap.yaml"
+            | "mix.lock"
+            | "Podfile.lock"
+            | "pubspec.lock"
+    )
+}
+
+fn should_skip_data_blob(path: &Path, byte_len: u64, opts: &IngestOptions) -> bool {
+    if opts.include_data_files {
+        return false;
+    }
+    if let Some(name) = path.file_name().and_then(|s| s.to_str()) {
+        if is_lockfile_name(name) {
+            return true;
+        }
+    }
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(str::to_ascii_lowercase);
+    let is_data_ext = matches!(
+        ext.as_deref(),
+        Some("json" | "jsonl" | "ndjson" | "csv" | "tsv" | "lock" | "xml")
+    );
+    is_data_ext && byte_len > opts.max_data_file_bytes
+}
+
+fn git_commit_epochs(root: &Path) -> HashMap<String, i64> {
+    let mut out = HashMap::new();
+    let Ok(output) = std::process::Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args([
+            "log",
+            "--no-merges",
+            "-n",
+            "5000",
+            "--format=__COMMIT__%ct",
+            "--name-only",
+        ])
+        .output()
+    else {
+        return out;
+    };
+    if !output.status.success() {
+        return out;
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let mut cur_epoch: Option<i64> = None;
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(ts_str) = trimmed.strip_prefix("__COMMIT__") {
+            cur_epoch = ts_str.parse::<i64>().ok();
+            continue;
+        }
+        if let Some(epoch) = cur_epoch {
+            out.entry(trimmed.replace('\\', "/")).or_insert(epoch);
+        }
+    }
+    out
+}
+
+fn file_mtime_epoch(path: &Path) -> Option<i64> {
+    let modified = std::fs::metadata(path).ok()?.modified().ok()?;
+    let secs = modified
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_secs();
+    i64::try_from(secs).ok()
+}
+
+fn load_other_repo_provenance_paths(
+    db: &EmbeddedDatabase,
+    repo_root: &str,
+    is_hybrid_kb: bool,
+) -> HashSet<String> {
+    let mut paths = HashSet::new();
+    if !is_hybrid_kb {
+        return paths;
+    }
+    if let Ok(rows) = db.query_params(
+        "SELECT rel_path FROM _hdb_plugin_file_provenance WHERE repo_root != $1",
+        &[Value::String(repo_root.to_string())],
+    ) {
+        for r in rows {
+            if let Some(Value::String(rel)) = r.values.first() {
+                paths.insert(rel.clone());
+            }
+        }
+    }
+    paths
+}
+
+fn prune_repo_provenance(
+    db: &EmbeddedDatabase,
+    repo_root: &str,
+    keep_rel: &HashSet<String>,
+) -> Result<()> {
+    let Ok(rows) = db.query_params(
+        "SELECT rel_path FROM _hdb_plugin_file_provenance WHERE repo_root = $1",
+        &[Value::String(repo_root.to_string())],
+    ) else {
+        return Ok(());
+    };
+    for r in rows {
+        if let Some(Value::String(rel)) = r.values.first() {
+            if !keep_rel.contains(rel) {
+                let _ = db.execute_params(
+                    "DELETE FROM _hdb_plugin_file_provenance WHERE repo_root = $1 AND rel_path = $2",
+                    &[Value::String(repo_root.to_string()), Value::String(rel.clone())],
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+fn upsert_provenance_records(
+    db: &EmbeddedDatabase,
+    repo_root: &str,
+    records: &[ProvenanceRecord],
+) -> Result<()> {
+    for rec in records {
+        db.execute_params(
+            "INSERT INTO _hdb_plugin_file_provenance (repo_root, rel_path, file_kind, last_commit_epoch, content_hash) \
+             VALUES ($1, $2, $3, $4, $5) \
+             ON CONFLICT (repo_root, rel_path) DO UPDATE SET \
+                file_kind = EXCLUDED.file_kind, \
+                last_commit_epoch = EXCLUDED.last_commit_epoch, \
+                content_hash = EXCLUDED.content_hash",
+            &[
+                Value::String(repo_root.to_string()),
+                Value::String(rec.rel_path.clone()),
+                Value::String(rec.file_kind.to_string()),
+                rec.last_commit_epoch.map_or(Value::Null, Value::Int8),
+                Value::String(rec.content_hash.clone()),
+            ],
+        )?;
+    }
     Ok(())
 }
 
@@ -1620,6 +2078,14 @@ mod tests {
         assert!(matches!(classify(Path::new("a.rs")), Class::Code("rust")));
         assert!(matches!(classify(Path::new("a.py")), Class::Code("python")));
         assert!(matches!(classify(Path::new("a.tsx")), Class::Code("tsx")));
+        assert!(matches!(
+            classify(Path::new("deploy.sh")),
+            Class::Code("bash")
+        ));
+        assert!(matches!(
+            classify(Path::new("db_mem_opt.bash")),
+            Class::Code("bash")
+        ));
         assert!(matches!(
             classify(Path::new("a.md")),
             Class::CodeAndDoc("markdown")

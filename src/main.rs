@@ -29,9 +29,14 @@ use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
 use heliosdb_nano::EmbeddedDatabase;
 
+mod artifacts;
 mod checkpoint;
 mod config;
 mod distill;
+mod doc_search;
+mod drift;
+mod embedder;
+mod frontmatter;
 mod ingest;
 mod kb;
 mod linker;
@@ -246,7 +251,19 @@ enum Commands {
         /// slightly longer per-batch responses.
         #[arg(long, default_value_t = 8)]
         llm_distill_batch_size: usize,
-        /// Persistent symbol vector compression mode when embeddings are enabled: auto | pq | none.
+        /// Embedding model preset when `--with-embeddings` is set
+        /// (bge-small-en-v1.5 | bge-small-en-v1.5-q | multilingual-e5-small |
+        /// paraphrase-multilingual-minilm-l12-v2).
+        #[arg(long, default_value = "bge-small-en-v1.5")]
+        embed_model: String,
+        /// When set, ingest lockfiles and large JSON/CSV/XML data blobs.
+        #[arg(long, default_value_t = false)]
+        include_data_files: bool,
+        /// Byte threshold above which structured data blobs are skipped unless
+        /// `--include-data-files` is set.
+        #[arg(long, default_value_t = ingest::DEFAULT_MAX_DATA_FILE_BYTES)]
+        max_data_file_bytes: u64,
+        /// Persist symbol vector compression mode when embeddings are enabled: auto | pq | none.
         #[arg(long, default_value = "auto", value_parser = ["auto", "pq", "none"])]
         vector_compression: String,
     },
@@ -255,9 +272,27 @@ enum Commands {
     /// code-graph indexer + graph-rag doc projection.
     Ingest {
         /// Source root (absolute path). Must already be registered
-        /// via `init`.
+        /// via `init` (or belong to a linked git worktree / use `--kb`).
         #[arg(long)]
         source: PathBuf,
+
+        /// Explicit KB directory override (useful for hybrid KBs or un-registered checkouts).
+        #[arg(long, value_name = "PATH")]
+        kb: Option<PathBuf>,
+
+        /// Target Nano copy-on-write branch (`main`, a branch name, or `auto`
+        /// to mirror the active git branch). Defaults to `main`.
+        #[arg(long, value_name = "BRANCH")]
+        branch: Option<String>,
+
+        /// Base Nano branch to fork from when creating or resetting `--branch`
+        /// (defaults to `main`).
+        #[arg(long, value_name = "BRANCH")]
+        from_branch: Option<String>,
+
+        /// Drop and recreate non-main `--branch` from `--from-branch` before ingesting.
+        #[arg(long, default_value_t = false)]
+        reset_branch: bool,
 
         /// Also extract text from PDFs / DOCX / XLSX. Default on.
         #[arg(long, action = clap::ArgAction::Set, default_value_t = true)]
@@ -324,9 +359,25 @@ enum Commands {
         /// Restrict ingest & code indexing to these repository-relative paths (repeatable or comma-separated).
         #[arg(long, value_delimiter = ',')]
         only_paths: Vec<String>,
-        /// Restrict ingest to modified, staged, and untracked paths reported by `git` under `--source`.
+        /// Restrict ingest to modified, staged, and untracked paths reported by `git` under `--source`
+        /// (plus commits since `--from-branch` / `--git-base` when indexing a non-main branch).
         #[arg(long, default_value_t = false)]
         git_changed: bool,
+        /// Optional base git ref (e.g. `main` or `origin/main`) to include `git diff <REF>...HEAD` paths.
+        #[arg(long, value_name = "REF")]
+        git_base: Option<String>,
+        /// Embedding model preset when `--with-embeddings` is set
+        /// (bge-small-en-v1.5 | bge-small-en-v1.5-q | multilingual-e5-small |
+        /// paraphrase-multilingual-minilm-l12-v2).
+        #[arg(long, default_value = "bge-small-en-v1.5")]
+        embed_model: String,
+        /// When set, ingest lockfiles and large JSON/CSV/XML data blobs.
+        #[arg(long, default_value_t = false)]
+        include_data_files: bool,
+        /// Byte threshold above which structured data blobs are skipped unless
+        /// `--include-data-files` is set.
+        #[arg(long, default_value_t = ingest::DEFAULT_MAX_DATA_FILE_BYTES)]
+        max_data_file_bytes: u64,
         /// Persistent symbol vector compression mode when embeddings are enabled: auto | pq | none.
         #[arg(long, default_value = "auto", value_parser = ["auto", "pq", "none"])]
         vector_compression: String,
@@ -336,6 +387,10 @@ enum Commands {
     Status {
         #[arg(long)]
         source: Option<PathBuf>,
+
+        /// Inspect live stats on a specific Nano branch (or `auto` for git branch).
+        #[arg(long, value_name = "BRANCH")]
+        branch: Option<String>,
 
         /// If a `serve --http <addr>` is running for this source,
         /// fetch live cache stats from it. Best-effort: a dead /
@@ -354,9 +409,59 @@ enum Commands {
         #[arg(long)]
         source: Option<PathBuf>,
 
+        /// Inspect diagnostics on a specific Nano branch (or `auto` for git branch).
+        #[arg(long, value_name = "BRANCH")]
+        branch: Option<String>,
+
         /// Running HTTP MCP endpoint to probe, e.g. http://127.0.0.1:8765.
         #[arg(long, value_name = "URL")]
         mcp_url: Option<String>,
+
+        /// Audit corpus hygiene (blob skew, non-English embedder mismatch,
+        /// zero cross-doc edges, stale `.fastembed_cache` directories).
+        #[arg(long, default_value_t = false)]
+        hygiene: bool,
+    },
+
+    /// Emit or update a compact AGENTS.md routing block from the KB atlas.
+    EmitAgentsMd {
+        /// Registered source root (uses its configured or co-located KB).
+        #[arg(long)]
+        source: Option<PathBuf>,
+        /// Direct KB directory override (useful for hybrid KBs).
+        #[arg(long, value_name = "PATH")]
+        kb: Option<PathBuf>,
+        /// Nano branch to read from (`main` or `auto`).
+        #[arg(long, value_name = "BRANCH")]
+        branch: Option<String>,
+        /// Optional file path to write/update (`<!-- HELIOS-CODEKB-ATLAS:START -->` block).
+        #[arg(long, value_name = "FILE")]
+        out: Option<PathBuf>,
+    },
+
+    /// Detect documentation referencing scripts/code modified after doc `updated_at`.
+    Drift {
+        /// Registered source root.
+        #[arg(long)]
+        source: Option<PathBuf>,
+        /// Direct KB directory override.
+        #[arg(long, value_name = "PATH")]
+        kb: Option<PathBuf>,
+        /// Nano branch to check (`main` or `auto`).
+        #[arg(long, value_name = "BRANCH")]
+        branch: Option<String>,
+        /// Maximum drifted doc entries to report.
+        #[arg(long, default_value_t = 25)]
+        limit: usize,
+        /// Optional repository relative path prefix filter.
+        #[arg(long)]
+        path_prefix: Option<String>,
+        /// Emit machine-readable JSON instead of text summary.
+        #[arg(long, default_value_t = false)]
+        json: bool,
+        /// Exit non-zero if any drifted documents are detected (CI gate).
+        #[arg(long, default_value_t = false)]
+        fail_on_drift: bool,
     },
 
     /// Read or update a value in the config TOML.
@@ -443,24 +548,31 @@ async fn main() -> Result<()> {
             llm_distill_concurrency,
             llm_distill_max_symbols,
             llm_distill_batch_size,
+            embed_model,
+            include_data_files,
+            max_data_file_bytes,
             vector_compression,
         } => {
             let mode = match mode {
                 Some(m) => KbMode::parse(&m)?,
                 None => Config::load_or_default()?.default_mode,
             };
+            let embed_model = embed_model.parse::<embedder::EmbedModelPreset>()?;
             let vector_compression = VectorCompression::parse(&vector_compression)?;
             init(&source, mode, kb.as_deref())?;
             if ingest {
                 let canonical_source = source.canonicalize().unwrap_or_else(|_| source.clone());
-                let kb_dir = lookup_kb_dir(&canonical_source)?;
+                let spec = lookup_kb_spec(&canonical_source, kb.as_deref())?;
                 let opts = IngestOptions {
                     source_root: canonical_source,
-                    kb_dir,
+                    kb_dir: spec.kb_dir,
                     include_binary_docs,
                     force_reparse: force,
                     durable_writes,
                     with_embeddings,
+                    embed_model,
+                    include_data_files,
+                    max_data_file_bytes,
                     background_quality,
                     skip_linker,
                     skip_cross_file_resolve,
@@ -468,6 +580,10 @@ async fn main() -> Result<()> {
                     skip_code_graph,
                     only_paths: None,
                     vector_compression,
+                    branch: None,
+                    from_branch: None,
+                    reset_branch: false,
+                    is_hybrid_kb: mode == KbMode::Hybrid,
                     llm_distill: build_llm_distill_opts(
                         with_llm_distill,
                         &llm_distill_endpoint,
@@ -477,12 +593,16 @@ async fn main() -> Result<()> {
                         llm_distill_batch_size,
                     ),
                 };
-                run_and_print_ingest(&opts)?;
+                run_and_print_ingest(&opts, kb.is_some())?;
             }
             Ok(())
         }
         Commands::Ingest {
             source,
+            kb,
+            branch,
+            from_branch,
+            reset_branch,
             include_binary_docs,
             force,
             durable_writes,
@@ -500,27 +620,54 @@ async fn main() -> Result<()> {
             llm_distill_batch_size,
             only_paths,
             git_changed,
+            git_base,
+            embed_model,
+            include_data_files,
+            max_data_file_bytes,
             vector_compression,
         } => {
             let canonical_source = source.canonicalize()?;
-            let kb_dir = lookup_kb_dir(&canonical_source)?;
+            let spec = lookup_kb_spec(&canonical_source, kb.as_deref())?;
+            let resolved_branch =
+                kb::resolve_branch_arg(branch.as_deref(), Some(&canonical_source))?;
+            let resolved_from_branch = from_branch
+                .as_deref()
+                .map(kb::sanitize_branch_name)
+                .transpose()?;
+            let embed_model = embed_model.parse::<embedder::EmbedModelPreset>()?;
             let vector_compression = VectorCompression::parse(&vector_compression)?;
-            let resolved_only_paths = if only_paths.is_empty() && !git_changed {
+            let resolved_only_paths = if only_paths.is_empty() && !git_changed && git_base.is_none()
+            {
                 None
             } else {
                 let mut combined = only_paths;
-                if git_changed {
-                    combined.extend(collect_git_changed_paths(&canonical_source)?);
+                if git_changed || git_base.is_some() {
+                    let parent_hint = resolved_from_branch.as_deref().unwrap_or("main");
+                    let base_ref = if git_base.is_some() {
+                        git_base.as_deref()
+                    } else if resolved_branch != "main" {
+                        auto_detect_git_diff_base(&canonical_source, parent_hint)
+                    } else {
+                        None
+                    };
+                    combined.extend(collect_git_changed_paths(
+                        &canonical_source,
+                        base_ref,
+                        git_changed,
+                    )?);
                 }
                 Some(combined)
             };
             let opts = IngestOptions {
                 source_root: canonical_source,
-                kb_dir,
+                kb_dir: spec.kb_dir,
                 include_binary_docs,
                 force_reparse: force,
                 durable_writes,
                 with_embeddings,
+                embed_model,
+                include_data_files,
+                max_data_file_bytes,
                 background_quality,
                 skip_linker,
                 skip_cross_file_resolve,
@@ -528,6 +675,10 @@ async fn main() -> Result<()> {
                 skip_code_graph,
                 only_paths: resolved_only_paths,
                 vector_compression,
+                branch: Some(resolved_branch),
+                from_branch: resolved_from_branch,
+                reset_branch,
+                is_hybrid_kb: spec.mode == KbMode::Hybrid,
                 llm_distill: build_llm_distill_opts(
                     with_llm_distill,
                     &llm_distill_endpoint,
@@ -537,10 +688,52 @@ async fn main() -> Result<()> {
                     llm_distill_batch_size,
                 ),
             };
-            run_and_print_ingest(&opts)
+            run_and_print_ingest(&opts, kb.is_some())
         }
-        Commands::Status { source, mcp_url } => status(source.as_deref(), mcp_url.as_deref()),
-        Commands::Doctor { source, mcp_url } => doctor(source.as_deref(), mcp_url.as_deref()),
+        Commands::Status {
+            source,
+            branch,
+            mcp_url,
+        } => status(source.as_deref(), branch.as_deref(), mcp_url.as_deref()),
+        Commands::Doctor {
+            source,
+            branch,
+            mcp_url,
+            hygiene,
+        } => doctor(
+            source.as_deref(),
+            branch.as_deref(),
+            mcp_url.as_deref(),
+            hygiene,
+        ),
+        Commands::EmitAgentsMd {
+            source,
+            kb,
+            branch,
+            out,
+        } => emit_agents_md_cli(
+            source.as_deref(),
+            kb.as_deref(),
+            branch.as_deref(),
+            out.as_deref(),
+        ),
+        Commands::Drift {
+            source,
+            kb,
+            branch,
+            limit,
+            path_prefix,
+            json,
+            fail_on_drift,
+        } => drift_cli(
+            source.as_deref(),
+            kb.as_deref(),
+            branch.as_deref(),
+            limit,
+            path_prefix.as_deref(),
+            json,
+            fail_on_drift,
+        ),
         Commands::Config { action } => match action {
             ConfigAction::Show => {
                 let cfg = Config::load_or_default()?;
@@ -633,13 +826,10 @@ async fn serve(
     cli_wrapper_cache_size: Option<usize>,
 ) -> Result<()> {
     let cfg = Config::load_or_default()?;
-    let spec = cfg
-        .lookup_for_source(source)
-        .with_context(|| format!(
-            "no KB configured for source `{}`. Run `heliosdb-codekb-mcp init --source {} --mode <co-located|global|hybrid>` first.",
-            source.display(),
-            source.display(),
-        ))?;
+    let canonical_source = source
+        .canonicalize()
+        .unwrap_or_else(|_| source.to_path_buf());
+    let spec = lookup_kb_spec(&canonical_source, None)?;
 
     // Resolve gateway config: CLI flag → config TOML → built-in default.
     let profile_str = cli_profile
@@ -1250,13 +1440,21 @@ fn init(
     Ok(())
 }
 
-fn doctor(source: Option<&std::path::Path>, mcp_url: Option<&str>) -> Result<()> {
+fn doctor(
+    source: Option<&std::path::Path>,
+    branch: Option<&str>,
+    mcp_url: Option<&str>,
+    hygiene: bool,
+) -> Result<()> {
     let cfg_path = Config::path()?;
     let cfg = Config::load_or_default()?;
+    let cache_dir = embedder::resolve_cache_dir();
+    let (cache_state, cache_path) = embedder::inspect_cache_dir_status(&cache_dir);
 
     println!("binary : heliosdb-codekb-mcp {}", env!("CARGO_PKG_VERSION"));
     println!("config : {}", cfg_path.display());
     println!("default-mode : {}", cfg.default_mode.as_str());
+    println!("model cache : {cache_path} ({cache_state})");
     println!(
         "serve defaults : profile={} mega_tool={} wrapper_cache_size={}",
         cfg.serve.profile.as_deref().unwrap_or("(default standard)"),
@@ -1277,9 +1475,12 @@ fn doctor(source: Option<&std::path::Path>, mcp_url: Option<&str>) -> Result<()>
                 s.display()
             )
         })?;
+        let resolved_branch = branch
+            .map(|b| kb::resolve_branch_arg(Some(b), Some(&canonical)))
+            .transpose()?;
         println!("source : {}", canonical.display());
-        match cfg.lookup_for_source(&canonical) {
-            Some(spec) => {
+        match lookup_kb_spec(&canonical, None) {
+            Ok(spec) => {
                 println!("kb     : {}", spec.kb_dir.display());
                 println!("mode   : {}", spec.mode.as_str());
                 let lock_path = spec.kb_dir.join("LOCK");
@@ -1302,16 +1503,338 @@ fn doctor(source: Option<&std::path::Path>, mcp_url: Option<&str>) -> Result<()>
                 }
                 print_resume_state(&spec.kb_dir);
                 print_quality_phase(&spec.kb_dir);
-                print_kb_live_stats(&spec.kb_dir);
+                print_kb_live_stats(&spec.kb_dir, resolved_branch.as_deref());
+                if hygiene {
+                    print_doctor_hygiene(&canonical, &spec.kb_dir, resolved_branch.as_deref());
+                }
             }
-            None => println!("kb     : no KB configured for {}", canonical.display()),
+            Err(_) => println!("kb     : no KB configured for {}", canonical.display()),
         }
+    } else if hygiene {
+        print_cwd_cache_warning(None);
     }
 
     if let Some(url) = mcp_url {
         print_mcp_http_info(url);
     }
 
+    Ok(())
+}
+
+fn print_cwd_cache_warning(source: Option<&std::path::Path>) {
+    if let Ok(cwd) = std::env::current_dir() {
+        let stale = cwd.join(".fastembed_cache");
+        if stale.exists() {
+            println!(
+                "hygiene WARN: stale .fastembed_cache directory at {} (models now resolve via {})",
+                stale.display(),
+                embedder::resolve_cache_dir().display()
+            );
+        }
+    }
+    if let Some(src) = source {
+        let stale = src.join(".fastembed_cache");
+        if stale.exists() {
+            println!(
+                "hygiene WARN: stale .fastembed_cache inside source tree at {}",
+                stale.display()
+            );
+        }
+    }
+}
+
+fn print_doctor_hygiene(source: &std::path::Path, kb_dir: &std::path::Path, branch: Option<&str>) {
+    print_cwd_cache_warning(Some(source));
+    let Ok(db) = EmbeddedDatabase::open_read_only(kb_dir) else {
+        println!(
+            "hygiene: could not open KB read-only at {}",
+            kb_dir.display()
+        );
+        return;
+    };
+    let _ = kb::with_branch_scope(&db, branch, || {
+        print_doctor_hygiene_inner(&db);
+        Ok(())
+    });
+}
+
+fn print_doctor_hygiene_inner(db: &EmbeddedDatabase) {
+    let preset = embedder::load_kb_embed_model(db);
+    println!(
+        "hygiene: embed_model={} multilingual={}",
+        preset.as_str(),
+        preset.is_multilingual()
+    );
+
+    let mut warnings = 0usize;
+    let v_str = |v: Option<&heliosdb_nano::Value>| match v {
+        Some(heliosdb_nano::Value::String(s)) => Some(s.clone()),
+        _ => None,
+    };
+
+    // 1. Check DocChunk single-file byte dominance (>25%) and non-English prose ratio.
+    if let Ok(rows) = db.query(
+        "SELECT COALESCE(source_ref, ''), COALESCE(text, '') FROM _hdb_graph_nodes WHERE node_kind = 'DocChunk'",
+        &[],
+    ) {
+        let mut by_doc: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+        let mut total_bytes: usize = 0;
+        let mut total_alpha: usize = 0;
+        let mut non_ascii_letters: usize = 0;
+        let mut non_en_stop_hits: usize = 0;
+        let mut word_count: usize = 0;
+
+        for r in rows {
+            let sref = v_str(r.values.first()).unwrap_or_default();
+            let text = v_str(r.values.get(1)).unwrap_or_default();
+            let body = frontmatter::strip_breadcrumb_header(&text);
+            let rel = frontmatter::parse_doc_rel_path_from_source_ref(&sref)
+                .unwrap_or(&sref)
+                .to_string();
+            *by_doc.entry(rel).or_insert(0) += body.len();
+            total_bytes += body.len();
+            // Sample up to 600 chars / 80 words per chunk so a single huge log/trace
+            // blob does not skew language detection across prose runbooks.
+            for c in body.chars().take(600) {
+                if c.is_alphabetic() {
+                    total_alpha += 1;
+                    if !c.is_ascii() {
+                        non_ascii_letters += 1;
+                    }
+                }
+            }
+            for w in body.split_whitespace().take(80) {
+                word_count += 1;
+                let lw = w.trim_matches(|c: char| !c.is_alphabetic()).to_ascii_lowercase();
+                if matches!(
+                    lw.as_str(),
+                    "und"
+                        | "oder"
+                        | "für"
+                        | "über"
+                        | "nicht"
+                        | "eine"
+                        | "einer"
+                        | "einen"
+                        | "wird"
+                        | "werden"
+                        | "sind"
+                        | "mit"
+                        | "bei"
+                        | "vom"
+                        | "zum"
+                        | "zur"
+                        | "avec"
+                        | "pour"
+                        | "dans"
+                        | "sont"
+                        | "une"
+                ) {
+                    non_en_stop_hits += 1;
+                }
+            }
+        }
+
+        if total_bytes > 0 {
+            if let Some((top_doc, top_bytes)) = by_doc.iter().max_by_key(|(_, b)| *b) {
+                let share = (*top_bytes as f64 / total_bytes as f64) * 100.0;
+                if share > 25.0 && by_doc.len() >= 2 {
+                    println!(
+                        "hygiene WARN: `{top_doc}` accounts for {share:.1}% of DocChunk bytes ({top_bytes}/{total_bytes}); consider excluding data blobs via .heliosignore or --max-data-file-bytes"
+                    );
+                    warnings += 1;
+                }
+            }
+        }
+        let non_ascii_pct = if total_alpha > 0 {
+            (non_ascii_letters as f64 / total_alpha as f64) * 100.0
+        } else {
+            0.0
+        };
+        let stop_pct = if word_count > 0 {
+            (non_en_stop_hits as f64 / word_count as f64) * 100.0
+        } else {
+            0.0
+        };
+        if !preset.is_multilingual() && (non_ascii_pct > 1.5 || stop_pct > 1.5) {
+            println!(
+                "hygiene WARN: detected non-English prose (non-ASCII={non_ascii_pct:.1}%, stopword_hits={stop_pct:.1}%) with English-only `{}`; re-ingest with `--embed-model multilingual-e5-small`",
+                preset.as_str()
+            );
+            warnings += 1;
+        }
+
+        // 2. Check cross-doc connectivity on multi-doc corpora.
+        if by_doc.len() >= 3 {
+            let edge_count = db
+                .query(
+                    "SELECT count(*) FROM _hdb_graph_edges WHERE edge_kind IN ('DOC_LINKS_TO', 'REFERENCES_ARTIFACT', 'MENTIONS')",
+                    &[],
+                )
+                .ok()
+                .and_then(|rs| rs.first().and_then(|r| r.values.first()).cloned())
+                .and_then(|v| match v {
+                    heliosdb_nano::Value::Int8(n) => Some(n),
+                    heliosdb_nano::Value::Int4(n) => Some(i64::from(n)),
+                    _ => None,
+                })
+                .unwrap_or(0);
+            if edge_count == 0 {
+                println!(
+                    "hygiene WARN: 0 cross-doc or artifact edges found across {} doc files",
+                    by_doc.len()
+                );
+                warnings += 1;
+            }
+        }
+    }
+
+    if warnings == 0 {
+        println!("hygiene OK: no corpus hygiene anomalies detected");
+    }
+}
+
+fn resolve_kb_for_cli(
+    source: Option<&std::path::Path>,
+    kb: Option<&std::path::Path>,
+) -> Result<(PathBuf, String)> {
+    if let Some(kb_path) = kb {
+        let label = source
+            .and_then(|s| s.file_name())
+            .or_else(|| kb_path.file_name())
+            .and_then(|s| s.to_str())
+            .unwrap_or("hybrid-kb")
+            .to_string();
+        return Ok((kb_path.to_path_buf(), label));
+    }
+    let Some(src) = source else {
+        bail!("pass either --source <PATH> or --kb <PATH>");
+    };
+    let canonical = src.canonicalize().unwrap_or_else(|_| src.to_path_buf());
+    let kb_dir = match lookup_kb_spec(&canonical, None) {
+        Ok(spec) => spec.kb_dir,
+        Err(_) if canonical.join(".helios-kb").exists() => canonical.join(".helios-kb"),
+        Err(e) => return Err(e),
+    };
+    let label = canonical
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("codekb")
+        .to_string();
+    Ok((kb_dir, label))
+}
+
+fn emit_agents_md_cli(
+    source: Option<&std::path::Path>,
+    kb: Option<&std::path::Path>,
+    branch: Option<&str>,
+    out: Option<&std::path::Path>,
+) -> Result<()> {
+    let (kb_dir, label) = resolve_kb_for_cli(source, kb)?;
+    let resolved_branch = branch
+        .map(|b| kb::resolve_branch_arg(Some(b), source))
+        .transpose()?;
+    let atlas = if let Ok(db_ro) = EmbeddedDatabase::open_read_only(&kb_dir) {
+        if let Ok(Some(a)) = kb::with_branch_scope(&db_ro, resolved_branch.as_deref(), || {
+            distill::read_kb_atlas(&db_ro)
+        }) {
+            a
+        } else {
+            drop(db_ro);
+            let db_rw = EmbeddedDatabase::new(&kb_dir)?;
+            kb::with_branch_scope(&db_rw, resolved_branch.as_deref(), || {
+                distill::build_kb_atlas(&db_rw)
+            })?
+        }
+    } else {
+        let db_rw = EmbeddedDatabase::new(&kb_dir)?;
+        kb::with_branch_scope(&db_rw, resolved_branch.as_deref(), || {
+            distill::build_kb_atlas(&db_rw)
+        })?
+    };
+    let block = distill::render_agents_md_block(&atlas, &label);
+    if let Some(target) = out {
+        const START: &str = "<!-- HELIOS-CODEKB-ATLAS:START -->";
+        const END: &str = "<!-- HELIOS-CODEKB-ATLAS:END -->";
+        let updated = if target.exists() {
+            let existing = std::fs::read_to_string(target)
+                .with_context(|| format!("read {}", target.display()))?;
+            if let (Some(s), Some(e)) = (existing.find(START), existing.find(END)) {
+                let end_idx = e + END.len();
+                let tail = existing[end_idx..].trim_start_matches('\n');
+                let head = &existing[..s];
+                if tail.is_empty() {
+                    format!("{head}{block}")
+                } else {
+                    format!("{head}{block}\n{tail}")
+                }
+            } else if existing.is_empty() {
+                block.clone()
+            } else if existing.ends_with('\n') {
+                format!("{existing}\n{block}")
+            } else {
+                format!("{existing}\n\n{block}")
+            }
+        } else {
+            block.clone()
+        };
+        if let Some(parent) = target.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(target, updated).with_context(|| format!("write {}", target.display()))?;
+        eprintln!("wrote KB atlas block to {}", target.display());
+    } else {
+        print!("{block}");
+    }
+    Ok(())
+}
+
+fn drift_cli(
+    source: Option<&std::path::Path>,
+    kb: Option<&std::path::Path>,
+    branch: Option<&str>,
+    limit: usize,
+    path_prefix: Option<&str>,
+    as_json: bool,
+    fail_on_drift: bool,
+) -> Result<()> {
+    let (kb_dir, _) = resolve_kb_for_cli(source, kb)?;
+    let resolved_branch = branch
+        .map(|b| kb::resolve_branch_arg(Some(b), source))
+        .transpose()?;
+    let db = EmbeddedDatabase::open_read_only(&kb_dir)
+        .or_else(|_| EmbeddedDatabase::new(&kb_dir))
+        .with_context(|| format!("open KB at {}", kb_dir.display()))?;
+    let report = kb::with_branch_scope(&db, resolved_branch.as_deref(), || {
+        drift::detect_doc_drift(&db, limit, path_prefix)
+    })?;
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        println!(
+            "drift check: docs_checked={} links_checked={} stale={}",
+            report.docs_checked,
+            report.links_checked,
+            report.stale_docs.len()
+        );
+        for item in &report.stale_docs {
+            println!(
+                "  [{}] {} -> {} (via {} `{}` | lag {}s)",
+                item.doc_updated_at.as_deref().unwrap_or("untagged"),
+                item.doc_path,
+                item.code_path,
+                item.via,
+                item.evidence,
+                item.lag_seconds
+            );
+        }
+    }
+    if fail_on_drift && !report.stale_docs.is_empty() {
+        bail!(
+            "detected {} potentially stale document(s)",
+            report.stale_docs.len()
+        );
+    }
     Ok(())
 }
 
@@ -1415,15 +1938,25 @@ fn proc_cmdline(pid: u32) -> Option<String> {
     Some(s.trim().to_string())
 }
 
-fn status(source: Option<&std::path::Path>, mcp_url: Option<&str>) -> Result<()> {
+fn status(
+    source: Option<&std::path::Path>,
+    branch: Option<&str>,
+    mcp_url: Option<&str>,
+) -> Result<()> {
     let cfg = Config::load_or_default()?;
     if let Some(s) = source {
         let s = s.canonicalize()?;
-        match cfg.lookup_for_source(&s) {
-            Some(spec) => {
+        let resolved_branch = branch
+            .map(|b| kb::resolve_branch_arg(Some(b), Some(&s)))
+            .transpose()?;
+        match lookup_kb_spec(&s, None) {
+            Ok(spec) => {
                 println!("source : {}", s.display());
                 println!("kb     : {}", spec.kb_dir.display());
                 println!("mode   : {}", spec.mode.as_str());
+                if let Some(ref b) = resolved_branch {
+                    println!("branch : {b}");
+                }
                 if let Ok(meta) = std::fs::metadata(&spec.kb_dir) {
                     println!("kb-on-disk : exists ({} bytes top-level)", meta.len());
                 } else {
@@ -1431,12 +1964,12 @@ fn status(source: Option<&std::path::Path>, mcp_url: Option<&str>) -> Result<()>
                 }
                 print_resume_state(&spec.kb_dir);
                 print_quality_phase(&spec.kb_dir);
-                print_kb_live_stats(&spec.kb_dir);
+                print_kb_live_stats(&spec.kb_dir, resolved_branch.as_deref());
                 if let Some(url) = mcp_url {
                     print_mcp_cache_stats(url);
                 }
             }
-            None => {
+            Err(_) => {
                 println!("no KB configured for {}", s.display());
             }
         }
@@ -1459,7 +1992,7 @@ fn status(source: Option<&std::path::Path>, mcp_url: Option<&str>) -> Result<()>
 /// Best-effort read-only open using Nano 5.0's lock-free `open_read_only`
 /// so `status` and `doctor` report live counts even while `serve --http`
 /// owns the RocksDB writer lock.
-fn print_kb_live_stats(kb_dir: &std::path::Path) {
+fn print_kb_live_stats(kb_dir: &std::path::Path, branch: Option<&str>) {
     if !kb_dir.exists() {
         return;
     }
@@ -1470,53 +2003,74 @@ fn print_kb_live_stats(kb_dir: &std::path::Path) {
             return;
         }
     };
-    let count_if_exists = |tbl: &str| -> Option<i64> {
-        let exists = db
-            .query_params(
-                "SELECT 1 FROM information_schema.tables WHERE table_name = $1",
-                &[heliosdb_nano::Value::String(tbl.to_string())],
-            )
-            .ok()
-            .is_some_and(|rows| !rows.is_empty());
-        if !exists {
-            return None;
-        }
-        let rows = db.query(&format!("SELECT COUNT(*) FROM {tbl}"), &[]).ok()?;
-        match rows.first()?.values.first()? {
-            heliosdb_nano::Value::Int8(n) => Some(*n),
-            heliosdb_nano::Value::Int4(n) => Some(*n as i64),
-            heliosdb_nano::Value::Int2(n) => Some(*n as i64),
-            _ => None,
-        }
-    };
-    let src = count_if_exists("src").unwrap_or(0);
-    let docs = count_if_exists("docs").unwrap_or(0);
-    let docs_md = count_if_exists("docs_md").unwrap_or(0);
-    let code_files = count_if_exists("_hdb_code_files").unwrap_or(0);
-    let symbols = count_if_exists("_hdb_code_symbols").unwrap_or(0);
-    let sym_cards = count_if_exists("_hdb_plugin_symbol_cards").unwrap_or(0);
-    let repomap_cards = count_if_exists("_hdb_plugin_repomap_cards").unwrap_or(0);
-    let graph_nodes = count_if_exists("_hdb_graph_nodes").unwrap_or(0);
-
-    println!(
-        "kb tables : src={src} docs={docs} docs_md={docs_md} code_files={code_files} symbols={symbols}"
-    );
-    println!(
-        "kb distill: symbol_cards={sym_cards} repomap_cards={repomap_cards} graph_nodes={graph_nodes}"
-    );
-    #[cfg(feature = "wrappers-semantic")]
-    {
-        match semantic_index::open_symbol_vector_index(&db) {
-            Ok(Some(idx)) => println!(
-                "vec index : {} vectors (pq={}, ram_bytes={})",
-                idx.len(),
-                idx.pq_active(),
-                idx.ram_vector_bytes()
-            ),
-            Ok(None) => println!("vec index : none"),
-            Err(e) => println!("vec index : (unavailable: {e})"),
-        }
+    let branches = kb::list_branch_names(&db);
+    if branches.len() > 1 || branch.is_some() {
+        println!("branches  : {}", branches.join(", "));
     }
+    let _ = kb::with_branch_scope(&db, branch, || {
+        let count_if_exists = |tbl: &str| -> Option<i64> {
+            let exists = db
+                .query_params(
+                    "SELECT 1 FROM information_schema.tables WHERE table_name = $1",
+                    &[heliosdb_nano::Value::String(tbl.to_string())],
+                )
+                .ok()
+                .is_some_and(|rows| !rows.is_empty());
+            if !exists {
+                return None;
+            }
+            let rows = db.query(&format!("SELECT COUNT(*) FROM {tbl}"), &[]).ok()?;
+            match rows.first()?.values.first()? {
+                heliosdb_nano::Value::Int8(n) => Some(*n),
+                heliosdb_nano::Value::Int4(n) => Some(*n as i64),
+                heliosdb_nano::Value::Int2(n) => Some(*n as i64),
+                _ => None,
+            }
+        };
+        let src = count_if_exists("src").unwrap_or(0);
+        let docs = count_if_exists("docs").unwrap_or(0);
+        let docs_md = count_if_exists("docs_md").unwrap_or(0);
+        let code_files = count_if_exists("_hdb_code_files").unwrap_or(0);
+        let symbols = count_if_exists("_hdb_code_symbols").unwrap_or(0);
+        let sym_cards = count_if_exists("_hdb_plugin_symbol_cards").unwrap_or(0);
+        let repomap_cards = count_if_exists("_hdb_plugin_repomap_cards").unwrap_or(0);
+        let graph_nodes = count_if_exists("_hdb_graph_nodes").unwrap_or(0);
+
+        println!(
+            "kb tables : src={src} docs={docs} docs_md={docs_md} code_files={code_files} symbols={symbols}"
+        );
+        println!(
+            "kb distill: symbol_cards={sym_cards} repomap_cards={repomap_cards} graph_nodes={graph_nodes}"
+        );
+        let embed_preset = embedder::load_kb_embed_model(&db);
+        println!(
+            "embed model: {} ({}-dim)",
+            embed_preset.as_str(),
+            embed_preset.dim()
+        );
+        #[cfg(feature = "wrappers-semantic")]
+        {
+            match semantic_index::open_symbol_vector_index(&db) {
+                Ok(Some(idx)) => println!(
+                    "vec index : {} vectors (pq={}, ram_bytes={})",
+                    idx.len(),
+                    idx.pq_active(),
+                    idx.ram_vector_bytes()
+                ),
+                Ok(None) => println!("vec index : none"),
+                Err(e) => println!("vec index : (unavailable: {e})"),
+            }
+            if let Ok(Some(didx)) = semantic_index::open_doc_chunk_vector_index(&db) {
+                println!(
+                    "doc vecs  : {} vectors (pq={}, ram_bytes={})",
+                    didx.len(),
+                    didx.pq_active(),
+                    didx.ram_vector_bytes()
+                );
+            }
+        }
+        Ok(())
+    });
 }
 
 /// Best-effort fetch + render of `cache` from the running MCP
@@ -1656,30 +2210,45 @@ fn print_quality_phase(kb_dir: &std::path::Path) {
     }
 }
 
-/// Resolve the canonical KB directory for a source root via the
-/// user's config TOML. Errors with a friendly hint if no KB has
-/// been registered for the source.
-fn lookup_kb_dir(canonical_source: &std::path::Path) -> Result<PathBuf> {
+/// Resolve the KB spec for a source root via config TOML, explicit `--kb`,
+/// or automatic linked Git worktree fallback (`--git-common-dir` -> main repo KB).
+fn lookup_kb_spec(
+    canonical_source: &std::path::Path,
+    kb_override: Option<&std::path::Path>,
+) -> Result<KbSpec> {
+    if let Some(kb_dir) = kb_override {
+        return Ok(KbSpec {
+            mode: KbMode::Hybrid,
+            kb_dir: kb_dir.to_path_buf(),
+        });
+    }
     let cfg = Config::load_or_default()?;
-    let spec = cfg.lookup_for_source(canonical_source).with_context(|| {
-        format!(
-            "no KB configured for source `{}`. Run `heliosdb-codekb-mcp init --source {} --mode <co-located|global|hybrid>` first.",
-            canonical_source.display(),
-            canonical_source.display(),
-        )
-    })?;
-    Ok(spec.kb_dir.clone())
+    if let Some(spec) = cfg.lookup_for_source(canonical_source) {
+        return Ok(spec);
+    }
+    if let Some(main_root) = kb::resolve_git_common_repo_root(canonical_source) {
+        if main_root != canonical_source {
+            if let Some(spec) = cfg.lookup_for_source(&main_root) {
+                return Ok(spec);
+            }
+            let colocated = main_root.join(".helios-kb");
+            if colocated.exists() {
+                return Ok(KbSpec {
+                    mode: KbMode::CoLocated,
+                    kb_dir: colocated,
+                });
+            }
+        }
+    }
+    bail!(
+        "no KB configured for source `{}`. Run `heliosdb-codekb-mcp init --source {} --mode <co-located|global|hybrid>` first.",
+        canonical_source.display(),
+        canonical_source.display(),
+    );
 }
 
-fn run_and_print_ingest(opts: &IngestOptions) -> Result<()> {
-    let cfg = Config::load_or_default()?;
-    let spec = cfg.lookup_for_source(&opts.source_root).with_context(|| {
-        format!(
-            "no KB configured for source `{}`. Run `heliosdb-codekb-mcp init --source {} --mode <co-located|global|hybrid>` first.",
-            opts.source_root.display(),
-            opts.source_root.display(),
-        )
-    })?;
+fn run_and_print_ingest(opts: &IngestOptions, explicit_kb: bool) -> Result<()> {
+    let kb_dir = &opts.kb_dir;
 
     // Detect "are we the detached background-quality child?" — the
     // parent sets `HELIOS_QUALITY_PROGRESS_FILE` on the child's env
@@ -1712,12 +2281,15 @@ fn run_and_print_ingest(opts: &IngestOptions) -> Result<()> {
         }
     };
 
-    let db = open_kb_for_ingest(&spec.kb_dir, opts.durable_writes)?;
+    let db = open_kb_for_ingest(kb_dir, opts.durable_writes)?;
     let summary = run_ingest(&db, inline_opts.clone())?;
 
     eprintln!("ingest summary");
     eprintln!("  source        : {}", opts.source_root.display());
-    eprintln!("  kb            : {}", spec.kb_dir.display());
+    eprintln!("  kb            : {}", kb_dir.display());
+    if !summary.branch.is_empty() && summary.branch != "main" {
+        eprintln!("  branch        : {}", summary.branch);
+    }
     eprintln!(
         "  wal sync      : {}",
         if opts.durable_writes {
@@ -1732,8 +2304,8 @@ fn run_and_print_ingest(opts: &IngestOptions) -> Result<()> {
         summary.code_upserts, summary.doc_upserts, summary.md_doc_upserts, summary.binary_upserts
     );
     eprintln!(
-        "  skipped       : {}  read errors: {}",
-        summary.skipped, summary.read_errors
+        "  skipped       : {} (data_blobs={})  read errors: {}",
+        summary.skipped, summary.skipped_data_blobs, summary.read_errors
     );
     eprintln!("  elapsed       : {} ms", summary.elapsed_ms);
     if !summary.read_error_samples.is_empty() {
@@ -1779,8 +2351,17 @@ fn run_and_print_ingest(opts: &IngestOptions) -> Result<()> {
     }
     if let Some(d) = summary.docs_md {
         eprintln!(
-            "  graph_rag md  : nodes={} edges={} rows_seen={} rows_skipped={}  (heading-chunked DocSection + PART_OF)",
+            "  graph_rag md  : nodes={} edges={} rows_seen={} rows_skipped={}  (breadcrumb DocSection + PART_OF)",
             d.nodes_added, d.edges_added, d.rows_seen, d.rows_skipped
+        );
+    }
+    if summary.artifacts_linked > 0
+        || summary.doc_links_added > 0
+        || summary.doc_vectors_indexed > 0
+    {
+        eprintln!(
+            "  artifacts/docs: artifact_nodes={} doc_links={} doc_vectors={}",
+            summary.artifacts_linked, summary.doc_links_added, summary.doc_vectors_indexed
         );
     }
     if let Some(l) = summary.links {
@@ -1810,20 +2391,54 @@ fn run_and_print_ingest(opts: &IngestOptions) -> Result<()> {
 
     if is_quality_child {
         // We are the background child; mark the progress file complete.
-        let progress_path = quality::progress_path(&spec.kb_dir);
+        let progress_path = quality::progress_path(kb_dir);
         quality::finalize(&progress_path)
             .with_context(|| format!("finalise {}", progress_path.display()))?;
     } else if opts.background_quality {
-        spawn_quality_child(opts, &spec.kb_dir)?;
+        spawn_quality_child(opts, kb_dir, explicit_kb)?;
     }
 
     Ok(())
 }
 
-/// Collect modified, staged, and untracked paths relative to `source_root`
-/// using `git status --porcelain -z -uall`. Includes both old and new paths
-/// for renames/copies so deletions and moves are reflected in the KB.
-fn collect_git_changed_paths(source_root: &std::path::Path) -> Result<Vec<String>> {
+fn auto_detect_git_diff_base<'a>(
+    source_root: &std::path::Path,
+    candidate: &'a str,
+) -> Option<&'a str> {
+    let head = std::process::Command::new("git")
+        .arg("-C")
+        .arg(source_root)
+        .args(["rev-parse", "--abbrev-ref", "HEAD"])
+        .output()
+        .ok()?;
+    if head.status.success() {
+        let head_name = String::from_utf8_lossy(&head.stdout).trim().to_string();
+        if head_name == candidate {
+            return None;
+        }
+    }
+    let verify = std::process::Command::new("git")
+        .arg("-C")
+        .arg(source_root)
+        .args([
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            &format!("{candidate}^{{commit}}"),
+        ])
+        .output()
+        .ok()?;
+    verify.status.success().then_some(candidate)
+}
+
+/// Collect modified, staged, untracked, and optional `git diff <base>...HEAD`
+/// paths relative to `source_root`. Includes both old and new paths for
+/// renames/copies so deletions and moves are reflected cleanly in the KB.
+fn collect_git_changed_paths(
+    source_root: &std::path::Path,
+    git_base: Option<&str>,
+    include_working_tree: bool,
+) -> Result<Vec<String>> {
     let toplevel_out = std::process::Command::new("git")
         .arg("-C")
         .arg(source_root)
@@ -1832,7 +2447,7 @@ fn collect_git_changed_paths(source_root: &std::path::Path) -> Result<Vec<String
         .with_context(|| format!("invoke git rev-parse in {}", source_root.display()))?;
     if !toplevel_out.status.success() {
         bail!(
-            "`--git-changed` requires a git repository at `{}`: {}",
+            "`--git-changed` / `--git-base` requires a git repository at `{}`: {}",
             source_root.display(),
             String::from_utf8_lossy(&toplevel_out.stderr).trim()
         );
@@ -1844,43 +2459,74 @@ fn collect_git_changed_paths(source_root: &std::path::Path) -> Result<Vec<String
         .canonicalize()
         .unwrap_or_else(|_| std::path::PathBuf::from(toplevel_str));
 
-    let out = std::process::Command::new("git")
-        .arg("-C")
-        .arg(source_root)
-        .args(["status", "--porcelain", "-z", "-uall"])
-        .output()
-        .with_context(|| format!("invoke git status in {}", source_root.display()))?;
-    if !out.status.success() {
-        bail!(
-            "`git status --porcelain` failed in `{}`: {}",
-            source_root.display(),
-            String::from_utf8_lossy(&out.stderr).trim()
-        );
-    }
-
-    let mut entries = out.stdout.split(|&b| b == 0).peekable();
+    let mut seen = std::collections::HashSet::new();
     let mut paths = Vec::new();
-    while let Some(raw) = entries.next() {
-        if raw.len() < 4 {
-            continue;
+    let mut push_repo_rel = |p: &str| {
+        if p.is_empty() {
+            return;
         }
-        let x = raw[0];
-        let y = raw[1];
-        let p = String::from_utf8_lossy(&raw[3..]).into_owned();
-        if !p.is_empty() {
-            let abs = toplevel.join(&p);
-            if let Ok(rel) = abs.strip_prefix(source_root) {
-                paths.push(rel.to_string_lossy().replace('\\', "/"));
+        let abs = toplevel.join(p);
+        if let Ok(rel) = abs.strip_prefix(source_root) {
+            let s = rel.to_string_lossy().replace('\\', "/");
+            if !s.is_empty() && seen.insert(s.clone()) {
+                paths.push(s);
             }
         }
-        if matches!(x, b'R' | b'C') || matches!(y, b'R' | b'C') {
-            if let Some(orig) = entries.next() {
-                let old = String::from_utf8_lossy(orig).into_owned();
-                if !old.is_empty() {
-                    let abs = toplevel.join(&old);
-                    if let Ok(rel) = abs.strip_prefix(source_root) {
-                        paths.push(rel.to_string_lossy().replace('\\', "/"));
-                    }
+    };
+
+    if let Some(base_ref) = git_base {
+        let diff_out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(source_root)
+            .args([
+                "diff",
+                "-z",
+                "--no-renames",
+                "--name-only",
+                &format!("{base_ref}...HEAD"),
+            ])
+            .output()
+            .with_context(|| format!("invoke git diff against `{base_ref}`"))?;
+        if !diff_out.status.success() {
+            bail!(
+                "`git diff {base_ref}...HEAD` failed in `{}`: {}",
+                source_root.display(),
+                String::from_utf8_lossy(&diff_out.stderr).trim()
+            );
+        }
+        for raw in diff_out.stdout.split(|&b| b == 0) {
+            if !raw.is_empty() {
+                push_repo_rel(&String::from_utf8_lossy(raw));
+            }
+        }
+    }
+
+    if include_working_tree {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(source_root)
+            .args(["status", "--porcelain", "-z", "-uall"])
+            .output()
+            .with_context(|| format!("invoke git status in {}", source_root.display()))?;
+        if !out.status.success() {
+            bail!(
+                "`git status --porcelain` failed in `{}`: {}",
+                source_root.display(),
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+
+        let mut entries = out.stdout.split(|&b| b == 0).peekable();
+        while let Some(raw) = entries.next() {
+            if raw.len() < 4 {
+                continue;
+            }
+            let x = raw[0];
+            let y = raw[1];
+            push_repo_rel(&String::from_utf8_lossy(&raw[3..]));
+            if matches!(x, b'R' | b'C') || matches!(y, b'R' | b'C') {
+                if let Some(orig) = entries.next() {
+                    push_repo_rel(&String::from_utf8_lossy(orig));
                 }
             }
         }
@@ -1893,7 +2539,11 @@ fn collect_git_changed_paths(source_root: &std::path::Path) -> Result<Vec<String
 /// to `<kb_dir>/quality-progress.json` and stderr to
 /// `<kb_dir>/quality.log`; `setsid(2)` puts it in its own session
 /// so the user closing the launching TTY doesn't SIGHUP it.
-fn spawn_quality_child(opts: &IngestOptions, kb_dir: &std::path::Path) -> Result<()> {
+fn spawn_quality_child(
+    opts: &IngestOptions,
+    kb_dir: &std::path::Path,
+    explicit_kb: bool,
+) -> Result<()> {
     let source_root = &opts.source_root;
     let progress_path = quality::progress_path(kb_dir);
     let log_path = quality::log_path(kb_dir);
@@ -1910,8 +2560,24 @@ fn spawn_quality_child(opts: &IngestOptions, kb_dir: &std::path::Path) -> Result
         .arg(source_root)
         .arg("--with-embeddings")
         .arg("--force")
+        .arg("--embed-model")
+        .arg(opts.embed_model.as_str())
+        .arg("--max-data-file-bytes")
+        .arg(opts.max_data_file_bytes.to_string())
         .arg("--vector-compression")
         .arg(opts.vector_compression.as_str());
+    if explicit_kb {
+        cmd.arg("--kb").arg(kb_dir);
+    }
+    if let Some(ref b) = opts.branch {
+        cmd.arg("--branch").arg(b);
+    }
+    if let Some(ref fb) = opts.from_branch {
+        cmd.arg("--from-branch").arg(fb);
+    }
+    if opts.include_data_files {
+        cmd.arg("--include-data-files");
+    }
     if opts.durable_writes {
         cmd.arg("--durable-writes");
     }

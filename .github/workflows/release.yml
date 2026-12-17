@@ -213,18 +213,28 @@ jobs:
           - os: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
             artifact: heliosdb-codekb-mcp-linux-x86_64
+            manylinux: false
             cargo_args: --locked
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            artifact: heliosdb-codekb-mcp-linux-x86_64-manylinux_2_28
+            manylinux: true
+            # Portable glibc 2.28+ binary (AlmaLinux 8 + static libstdc++) for RHEL 8+/Oracle Linux 8+ hosts (omits ONNX Runtime code-embed).
+            cargo_args: --locked --no-default-features --features native-binary-docs,wrappers-semantic
           - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
             artifact: heliosdb-codekb-mcp-linux-aarch64
+            manylinux: false
             cargo_args: --locked
           - os: macos-15
             target: aarch64-apple-darwin
             artifact: heliosdb-codekb-mcp-macos-aarch64
+            manylinux: false
             cargo_args: --locked
           - os: macos-15-intel
             target: x86_64-apple-darwin
             artifact: heliosdb-codekb-mcp-macos-x86_64
+            manylinux: false
             # ort-sys 2.0.0-rc.15 omits prebuilt ONNX binaries for x86_64-apple-darwin.
             cargo_args: --locked --no-default-features --features native-binary-docs,wrappers-semantic
 
@@ -235,23 +245,26 @@ jobs:
           ref: ${{ env.RELEASE_TAG }}
 
       - uses: dtolnay/rust-toolchain@stable
-        if: github.event_name == 'push' || inputs.target_filter == '' || inputs.target_filter == matrix.target
+        if: "!matrix.manylinux && (github.event_name == 'push' || inputs.target_filter == '' || inputs.target_filter == matrix.target)"
         with:
           targets: ${{ matrix.target }}
 
       - uses: Swatinem/rust-cache@v2
-        if: github.event_name == 'push' || inputs.target_filter == '' || inputs.target_filter == matrix.target
+        if: "!matrix.manylinux && (github.event_name == 'push' || inputs.target_filter == '' || inputs.target_filter == matrix.target)"
         with:
-          shared-key: release-${{ matrix.target }}
+          shared-key: release-${{ matrix.artifact }}
 
       - name: Install build dependencies (Linux)
-        if: runner.os == 'Linux' && (github.event_name == 'push' || inputs.target_filter == '' || inputs.target_filter == matrix.target)
+        if: "runner.os == 'Linux' && !matrix.manylinux && (github.event_name == 'push' || inputs.target_filter == '' || inputs.target_filter == matrix.target)"
         run: |
           sudo apt-get update
-          sudo apt-get install -y cmake clang libclang-dev pkg-config libssl-dev
+          sudo apt-get install -y cmake clang libclang-dev pkg-config libssl-dev g++
+          if [[ "${{ matrix.target }}" == *-linux-gnu ]]; then
+            echo "RUSTFLAGS=-C link-arg=-static-libstdc++" >> "$GITHUB_ENV"
+          fi
 
       - name: Configure macOS deployment target & Clang runtime
-        if: runner.os == 'macOS' && (github.event_name == 'push' || inputs.target_filter == '' || inputs.target_filter == matrix.target)
+        if: "runner.os == 'macOS' && !matrix.manylinux && (github.event_name == 'push' || inputs.target_filter == '' || inputs.target_filter == matrix.target)"
         shell: bash
         run: |
           set -euo pipefail
@@ -269,14 +282,33 @@ jobs:
           fi
 
       - name: Build release binary
-        if: github.event_name == 'push' || inputs.target_filter == '' || inputs.target_filter == matrix.target
+        if: "!matrix.manylinux && (github.event_name == 'push' || inputs.target_filter == '' || inputs.target_filter == matrix.target)"
         env:
           CARGO_BUILD_TARGET: ${{ matrix.target }}
         run: |
           cargo build --release --target ${{ matrix.target }} ${{ matrix.cargo_args }}
 
+      - name: Build portable manylinux_2_28 binary (AlmaLinux 8 / glibc 2.28)
+        if: "matrix.manylinux && (github.event_name == 'push' || inputs.target_filter == '' || inputs.target_filter == matrix.target)"
+        run: |
+          set -euo pipefail
+          docker run --rm \
+            -v "${GITHUB_WORKSPACE}:/work" \
+            -w /work \
+            quay.io/pypa/manylinux_2_28_x86_64 \
+            bash -euxc '
+              dnf install -y cmake clang-devel llvm-devel
+              curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable --profile minimal
+              source "$HOME/.cargo/env"
+              export CXXFLAGS="-include cstdint"
+              export RUSTFLAGS="-C link-arg=-static-libstdc++"
+              cargo build --release --target x86_64-unknown-linux-gnu ${{ matrix.cargo_args }}
+              strip target/x86_64-unknown-linux-gnu/release/heliosdb-codekb-mcp || true
+            '
+          sudo chown -R "$(id -u):$(id -g)" target
+
       - name: Strip binary
-        if: github.event_name == 'push' || inputs.target_filter == '' || inputs.target_filter == matrix.target
+        if: "!matrix.manylinux && (github.event_name == 'push' || inputs.target_filter == '' || inputs.target_filter == matrix.target)"
         working-directory: target/${{ matrix.target }}/release
         run: |
           if [ -f heliosdb-codekb-mcp ]; then

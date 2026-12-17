@@ -407,15 +407,15 @@ fn ask_outline_first_and_symbol_card_routing_regressions() {
 
     let srv = env.spawn_http(&["--profile", "standard", "--strip-tool-descriptions", "none"]);
 
-    // 1. Sentence-initial "How" must NOT route to symbol_card("How") -> routes to outline_first.
+    // 1. Sentence-initial "How" must NOT route to symbol_card("How") -> routes to hybrid_graph.
     let ask_how = srv.call_inner(
         "helios_ask",
         serde_json::json!({"question": "How does storage work?", "budget_tokens": 1200}),
     );
-    assert_eq!(ask_how["route"], "outline_first", "got {ask_how}");
+    assert_eq!(ask_how["route"], "hybrid_graph", "got {ask_how}");
     assert!(
         ask_how["result"]["count"].as_u64().unwrap_or(0) >= 1,
-        "expected outline_first hit for storage: {ask_how}"
+        "expected hybrid_graph hit for storage: {ask_how}"
     );
 
     // 2. Multi-word non-contiguous query in outline_first uses tokenized DocSection fallback.

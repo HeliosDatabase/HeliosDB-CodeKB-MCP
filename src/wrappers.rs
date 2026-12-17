@@ -104,12 +104,31 @@ pub fn dispatch(
     // Cache lookup — skip when capacity is 0 (the default). Repeats
     // within a serve session short-circuit; cache evicts LRU when
     // full. The `key` mixes tool name + canonical-JSON arg payload,
-    // so different field= selections / detail= levels each get their
+    // so different field= / detail= / branch= selections each get their
     // own slot.
     if let Some(cached) = cache_get(name, args) {
         return Some(Ok(cached));
     }
-    let result = (tool.handler)(db, args);
+    let branch_arg = args
+        .get("branch")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let result = crate::kb::with_branch_scope_str(db, branch_arg, || (tool.handler)(db, args)).map(
+        |mut v| {
+            if let Some(b) = branch_arg {
+                let sanitized =
+                    crate::kb::sanitize_branch_name(b).unwrap_or_else(|_| b.to_string());
+                if sanitized != "main" {
+                    if let Some(obj) = v.as_object_mut() {
+                        obj.entry("branch".to_string())
+                            .or_insert(JsonValue::String(sanitized));
+                    }
+                }
+            }
+            v
+        },
+    );
     if let Ok(ref v) = result {
         cache_put(name, args, v);
     }
@@ -280,6 +299,8 @@ pub fn mega_tool_descriptor() -> JsonValue {
     #[cfg(feature = "wrappers-semantic")]
     action_enum.push("semantic_filter");
     action_enum.extend_from_slice(&[
+        "atlas",
+        "doc_drift",
         "git_summary",
         "symbol_card",
         "query",
@@ -291,12 +312,14 @@ pub fn mega_tool_descriptor() -> JsonValue {
         "lsp_hover",
         "lsp_document_symbols",
         "ast_diff",
+        "branch_list",
+        "branch_diff",
         "list_actions",
     ]);
     let mut tool = json!({
         "name": MEGA_TOOL_NAME,
         "description": format!(
-            "Local code and documentation knowledge-base operations. The action field names the operation and args supplies its parameters. Plugin operations: {plugin_actions}. Engine operations: query, hybrid_search, graphrag_search, lsp_definition, lsp_references, lsp_call_hierarchy, lsp_hover, lsp_document_symbols, ast_diff. The list_actions operation returns each operation's argument schema."
+            "Local code & docs KB operations. Set action and args. Plugin: {plugin_actions}. Engine: query, hybrid_search, graphrag_search, lsp_definition, lsp_references, lsp_call_hierarchy, lsp_hover, lsp_document_symbols, ast_diff, branch_list, branch_diff. Call list_actions for schemas."
         ),
         "inputSchema": {
             "type": "object",
@@ -351,6 +374,8 @@ pub fn resolve_action_name(action: &str) -> Option<&'static str> {
         "doc_drill" => Some("helios_doc_drill"),
         #[cfg(feature = "wrappers-semantic")]
         "semantic_filter" => Some("helios_semantic_filter"),
+        "atlas" | "kb_atlas" => Some("helios_atlas"),
+        "doc_drift" | "drift" => Some("helios_doc_drift"),
         "git_summary" => Some("helios_git_summary"),
         "symbol_card" => Some("helios_symbol_card"),
         // Engine read-only tools we want exposed under the mega-tool.
@@ -363,6 +388,8 @@ pub fn resolve_action_name(action: &str) -> Option<&'static str> {
         "lsp_hover" => Some("helios_lsp_hover"),
         "lsp_document_symbols" => Some("helios_lsp_document_symbols"),
         "ast_diff" => Some("helios_ast_diff"),
+        "branch_list" => Some("heliosdb_branch_list"),
+        "branch_diff" => Some("heliosdb_branch_diff"),
         "list_actions" => Some("__list_actions"),
         _ => None,
     }
@@ -397,25 +424,33 @@ pub fn list_actions_payload() -> JsonValue {
         ),
         (
             "graphrag_search",
-            "Seed-text BFS expand. args: {seed_text, hops?, limit?, seed_kinds?, edge_kinds?}",
+            "Seed-text BFS expand. args: {seed_text, hops?, limit?, seed_kinds?, edge_kinds?, scoring?, max_chunks_per_doc?, branch?}",
         ),
         (
             "lsp_definition",
-            "Symbol definition lookup. args: {name, hint_file?, hint_kind?}",
+            "Symbol definition lookup. args: {name, hint_file?, hint_kind?, branch?}",
         ),
         (
             "lsp_references",
-            "All references to a symbol. args: {symbol_id}",
+            "All references to a symbol. args: {symbol_id, branch?}",
         ),
         (
             "lsp_call_hierarchy",
-            "Caller/callee traversal. args: {symbol_id, direction, depth}",
+            "Caller/callee traversal. args: {symbol_id, direction, depth, branch?}",
         ),
-        ("lsp_hover", "Signature + docstring. args: {symbol_id}"),
-        ("lsp_document_symbols", "Symbols in one file. args: {path}"),
+        ("lsp_hover", "Signature + docstring. args: {symbol_id, branch?}"),
+        ("lsp_document_symbols", "Symbols in one file. args: {path, kinds?, branch?}"),
         (
             "ast_diff",
-            "AST-level diff between branches/commits. args: {file, at_a, at_b}",
+            "AST-level diff between branches/commits. args: {path, at_a?, at_b?, branch?}",
+        ),
+        (
+            "branch_list",
+            "List CoW database branches in this KB. args: {}",
+        ),
+        (
+            "branch_diff",
+            "Compare two CoW database branches at table/row level. args: {source, target?, table?}",
         ),
     ];
     for (a, d) in engine_actions {
@@ -521,6 +556,18 @@ pub const PLUGIN_TOOLS: &[ToolDesc] = &[
         handler: semantic_filter_handler,
     },
     ToolDesc {
+        name: "helios_atlas",
+        description: crate::tool_meta::DESC_ATLAS,
+        input_schema: atlas_schema,
+        handler: atlas_handler,
+    },
+    ToolDesc {
+        name: "helios_doc_drift",
+        description: crate::tool_meta::DESC_DOC_DRIFT,
+        input_schema: doc_drift_schema,
+        handler: doc_drift_handler,
+    },
+    ToolDesc {
         name: "helios_git_summary",
         description: crate::tool_meta::DESC_GIT_SUMMARY,
         input_schema: git_summary_schema,
@@ -538,6 +585,14 @@ pub const PLUGIN_TOOLS: &[ToolDesc] = &[
 // Schema builders (kept as fns so the table can stay `const`)
 // ---------------------------------------------------------------------------
 
+fn branch_schema_prop() -> JsonValue {
+    json!({
+        "type": "string",
+        "default": "main",
+        "description": "Database branch to query. Defaults to main."
+    })
+}
+
 fn ask_schema() -> JsonValue {
     json!({
         "type": "object",
@@ -553,13 +608,28 @@ fn ask_schema() -> JsonValue {
                 "default": "answer",
                 "description": "Intent hint. answer returns compact evidence; edit favors exact paths/lines; audit favors broader coverage."
             },
+            "max_chunks_per_doc": {
+                "type": "integer",
+                "default": 2,
+                "minimum": 1,
+                "maximum": 10,
+                "description": "Maximum chunks returned per document on hybrid documentation queries. Defaults to 2."
+            },
+            "hops": {
+                "type": "integer",
+                "default": 1,
+                "minimum": 0,
+                "maximum": 3,
+                "description": "1-hop graph neighbor depth attached to documentation hits. Defaults to 1."
+            },
             "budget_tokens": {
                 "type": "integer",
                 "default": 1500,
                 "minimum": 200,
                 "maximum": 8000,
                 "description": "Approximate response budget, in tokens. The server keeps snippets and evidence inside this budget. Defaults to 1500."
-            }
+            },
+            "branch": branch_schema_prop()
         }
     })
 }
@@ -596,7 +666,8 @@ fn repo_summary_schema() -> JsonValue {
                 "minimum": 200,
                 "maximum": 8000,
                 "description": "Approximate response budget for the answer_card/evidence."
-            }
+            },
+            "branch": branch_schema_prop()
         }
     })
 }
@@ -618,6 +689,19 @@ fn file_lookup_schema() -> JsonValue {
                 "default": false,
                 "description": "Include compact content snippets. Off by default to avoid broad Read-style payloads."
             },
+            "content_mode": {
+                "type": "string",
+                "enum": ["none", "frontmatter", "excerpt", "full"],
+                "description": "Response verbosity: none, frontmatter, excerpt, or full."
+            },
+            "line_range": {
+                "type": "array",
+                "items": {
+                    "type": "integer",
+                    "description": "1-based inclusive line boundary."
+                },
+                "description": "Optional [start, end] 1-based inclusive line slice to return."
+            },
             "max_matches": {
                 "type": "integer",
                 "default": 10,
@@ -631,7 +715,8 @@ fn file_lookup_schema() -> JsonValue {
                 "minimum": 200,
                 "maximum": 8000,
                 "description": "Approximate maximum size of the returned card, in tokens. Defaults to 1200."
-            }
+            },
+            "branch": branch_schema_prop()
         }
     })
 }
@@ -653,6 +738,19 @@ fn doc_lookup_schema() -> JsonValue {
                 "default": false,
                 "description": "When true, include compact content snippets. Defaults to false."
             },
+            "content_mode": {
+                "type": "string",
+                "enum": ["none", "frontmatter", "excerpt", "full"],
+                "description": "Response verbosity: none, frontmatter, excerpt, or full."
+            },
+            "line_range": {
+                "type": "array",
+                "items": {
+                    "type": "integer",
+                    "description": "1-based inclusive line boundary."
+                },
+                "description": "Optional [start, end] 1-based inclusive line slice to return."
+            },
             "max_matches": {
                 "type": "integer",
                 "default": 10,
@@ -666,7 +764,8 @@ fn doc_lookup_schema() -> JsonValue {
                 "minimum": 200,
                 "maximum": 8000,
                 "description": "Approximate maximum size of the returned card, in tokens. Defaults to 1200."
-            }
+            },
+            "branch": branch_schema_prop()
         }
     })
 }
@@ -690,7 +789,8 @@ fn outline_first_schema() -> JsonValue {
                 "minimum": 200,
                 "maximum": 8000,
                 "description": "Approximate maximum size of the returned card, in tokens. Defaults to 1200."
-            }
+            },
+            "branch": branch_schema_prop()
         }
     })
 }
@@ -717,7 +817,8 @@ fn doc_drill_schema() -> JsonValue {
                 "minimum": 200,
                 "maximum": 12000,
                 "description": "Approximate maximum size of the returned card, in tokens. Defaults to 1500."
-            }
+            },
+            "branch": branch_schema_prop()
         }
     })
 }
@@ -748,7 +849,64 @@ fn semantic_filter_schema() -> JsonValue {
                 "minimum": 200,
                 "maximum": 8000,
                 "description": "Approximate maximum size of the returned card, in tokens. Defaults to 1200."
-            }
+            },
+            "branch": branch_schema_prop()
+        }
+    })
+}
+
+fn atlas_schema() -> JsonValue {
+    json!({
+        "type": "object",
+        "properties": {
+            "section": {
+                "type": "string",
+                "enum": ["all", "docs", "artifacts", "code", "clusters"],
+                "default": "all",
+                "description": "Atlas subset to return: all, docs, artifacts, code, or clusters. Defaults to all."
+            },
+            "limit": {
+                "type": "integer",
+                "default": 12,
+                "minimum": 1,
+                "maximum": 50,
+                "description": "Maximum items per section. Defaults to 12."
+            },
+            "budget_tokens": {
+                "type": "integer",
+                "default": 1200,
+                "minimum": 200,
+                "maximum": 8000,
+                "description": "Approximate response budget, in tokens. Defaults to 1200."
+            },
+            "branch": branch_schema_prop()
+        }
+    })
+}
+
+fn doc_drift_schema() -> JsonValue {
+    json!({
+        "type": "object",
+        "properties": {
+            "limit": {
+                "type": "integer",
+                "default": 25,
+                "minimum": 1,
+                "maximum": 200,
+                "description": "Maximum drifted doc entries to return. Defaults to 25."
+            },
+            "path_prefix": {
+                "type": "string",
+                "description": "Optional repository relative path prefix filtering docs or code."
+            },
+            "budget_tokens": {
+                "type": "integer",
+                "default": 1500,
+                "minimum": 200,
+                "maximum": 8000,
+                "description": "Approximate response budget, in tokens. Defaults to 1500."
+            },
+            "branch": branch_schema_prop()
         }
     })
 }
@@ -756,10 +914,11 @@ fn semantic_filter_schema() -> JsonValue {
 fn git_summary_schema() -> JsonValue {
     json!({
         "type": "object",
-        "required": ["commit_a", "commit_b"],
         "properties": {
-            "commit_a": { "type": "string", "description": "Base commit SHA." },
-            "commit_b": { "type": "string", "description": "Head commit SHA." },
+            "commit_a": { "type": "string", "description": "Base commit SHA (or pass branch_a)." },
+            "commit_b": { "type": "string", "description": "Head commit SHA (or pass branch_b; defaults to current)." },
+            "branch_a": { "type": "string", "description": "Base database branch name for cross-branch AST diff (such as main)." },
+            "branch_b": { "type": "string", "description": "Head database branch name for cross-branch AST diff." },
             "paths": {
                 "type": "array",
                 "items": { "type": "string" },
@@ -771,7 +930,8 @@ fn git_summary_schema() -> JsonValue {
                 "minimum": 200,
                 "maximum": 12000,
                 "description": "Approximate maximum size of the returned card, in tokens. Defaults to 1500."
-            }
+            },
+            "branch": branch_schema_prop()
         }
     })
 }
@@ -810,7 +970,8 @@ fn symbol_card_schema() -> JsonValue {
                 "minimum": 200,
                 "maximum": 8000,
                 "description": "Approximate maximum size of the returned card, in tokens. Defaults to 1200."
-            }
+            },
+            "branch": branch_schema_prop()
         }
     })
 }
@@ -900,6 +1061,8 @@ fn shorten_chars(s: &str, max_bytes: usize) -> (String, usize) {
     (s[..cut].to_string(), s.len().saturating_sub(cut))
 }
 
+const MAX_ANSWER_CARD_BYTES: usize = 24_576;
+
 fn attach_answer_card(
     mut payload: JsonValue,
     kind: &str,
@@ -924,7 +1087,144 @@ fn attach_answer_card(
         );
         obj.insert("answer_card".to_string(), card);
     }
+    enforce_answer_card_byte_budget(payload)
+}
+
+fn enforce_answer_card_byte_budget(mut payload: JsonValue) -> JsonValue {
+    let current_len = serde_json::to_string(&payload).map_or(0, |s| s.len());
+    if current_len <= MAX_ANSWER_CARD_BYTES {
+        return payload;
+    }
+
+    // Pass 1: cap oversized text/content/snippet/text fields across arrays & nested result.
+    for cap in [900usize, 320, 140] {
+        shrink_large_text_fields(&mut payload, cap);
+        if serde_json::to_string(&payload).map_or(0, |s| s.len()) <= MAX_ANSWER_CARD_BYTES {
+            mark_byte_budget_truncated(&mut payload);
+            return payload;
+        }
+    }
+
+    // Pass 2: progressively pop trailing elements from large arrays until within budget.
+    loop {
+        let len_now = serde_json::to_string(&payload).map_or(0, |s| s.len());
+        if len_now <= MAX_ANSWER_CARD_BYTES {
+            break;
+        }
+        if !pop_longest_array_tail(&mut payload) {
+            break;
+        }
+    }
+    mark_byte_budget_truncated(&mut payload);
     payload
+}
+
+fn mark_byte_budget_truncated(payload: &mut JsonValue) {
+    if let Some(card) = payload
+        .get_mut("answer_card")
+        .and_then(|v| v.as_object_mut())
+    {
+        card.insert("byte_budget_truncated".into(), JsonValue::Bool(true));
+    }
+}
+
+fn shrink_large_text_fields(val: &mut JsonValue, cap: usize) {
+    match val {
+        JsonValue::Object(map) => {
+            for (k, v) in map.iter_mut() {
+                if matches!(
+                    k.as_str(),
+                    "content" | "snippet" | "text" | "body" | "signature"
+                ) {
+                    if let JsonValue::String(s) = v {
+                        if s.len() > cap {
+                            let (short, _) = shorten_chars(s, cap);
+                            *s = format!("{short}...");
+                        }
+                    }
+                } else {
+                    shrink_large_text_fields(v, cap);
+                }
+            }
+        }
+        JsonValue::Array(arr) => {
+            for item in arr.iter_mut() {
+                shrink_large_text_fields(item, cap);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn pop_longest_array_tail(payload: &mut JsonValue) -> bool {
+    let mut best_len = 1usize;
+    let mut did_pop = false;
+
+    fn scan_best(v: &JsonValue, best: &mut usize) {
+        match v {
+            JsonValue::Object(map) => {
+                for val in map.values() {
+                    scan_best(val, best);
+                }
+            }
+            JsonValue::Array(arr) => {
+                if arr.len() > *best {
+                    *best = arr.len();
+                }
+                for item in arr {
+                    scan_best(item, best);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn pop_matching(v: &mut JsonValue, target_len: usize) -> bool {
+        match v {
+            JsonValue::Array(arr) if arr.len() == target_len && arr.len() > 1 => {
+                arr.pop();
+                true
+            }
+            JsonValue::Object(map) => {
+                for key in [
+                    "evidence",
+                    "matches",
+                    "chunks",
+                    "doc_hits",
+                    "references",
+                    "hits",
+                    "files",
+                ] {
+                    if let Some(child) = map.get_mut(key) {
+                        if pop_matching(child, target_len) {
+                            return true;
+                        }
+                    }
+                }
+                for child in map.values_mut() {
+                    if pop_matching(child, target_len) {
+                        return true;
+                    }
+                }
+                false
+            }
+            JsonValue::Array(arr) => {
+                for child in arr.iter_mut() {
+                    if pop_matching(child, target_len) {
+                        return true;
+                    }
+                }
+                false
+            }
+            _ => false,
+        }
+    }
+
+    scan_best(payload, &mut best_len);
+    if best_len > 1 {
+        did_pop = pop_matching(payload, best_len);
+    }
+    did_pop
 }
 
 fn first_backtick_term(question: &str) -> Option<String> {
@@ -1018,22 +1318,33 @@ fn is_question_or_english_stopword(word: &str) -> bool {
     )
 }
 
+fn is_markdown_file_path(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    lower.ends_with(".md") || lower.ends_with(".markdown") || lower.ends_with(".mdx")
+}
+
 fn likely_symbol_term(question: &str) -> Option<String> {
     if let Some(term) = first_backtick_term(question) {
-        return Some(term);
+        if !looks_like_path_token(&term)
+            && !term.starts_with("--")
+            && !term.contains("://")
+            && !term.contains(char::is_whitespace)
+        {
+            return Some(term);
+        }
     }
     question
         .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == ':'))
         .filter(|s| !s.is_empty())
         .find(|s| {
+            if is_question_or_english_stopword(s) {
+                return false;
+            }
             let has_scope = s.contains("::");
             let has_underscore = s.contains('_');
-            let has_internal_upper = s.chars().skip(1).any(|c| c.is_ascii_uppercase());
-            let starts_upper = s.chars().next().is_some_and(|c| c.is_ascii_uppercase());
-            has_scope
-                || has_underscore
-                || has_internal_upper
-                || (starts_upper && s.len() >= 2 && !is_question_or_english_stopword(s))
+            let has_lower = s.chars().any(|c| c.is_ascii_lowercase());
+            let has_internal_upper = has_lower && s.chars().skip(1).any(|c| c.is_ascii_uppercase());
+            has_scope || has_underscore || has_internal_upper
         })
         .map(str::to_string)
 }
@@ -1058,9 +1369,44 @@ fn looks_like_path_token(s: &str) -> bool {
     }
     let lower = s.to_ascii_lowercase();
     if [
-        ".rs", ".py", ".ts", ".tsx", ".js", ".jsx", ".go", ".java", ".kt", ".cs", ".cpp", ".c",
-        ".h", ".hpp", ".md", ".mdx", ".toml", ".yaml", ".yml", ".json", ".sql", ".proto",
+        ".rs",
+        ".py",
+        ".ts",
+        ".tsx",
+        ".js",
+        ".jsx",
+        ".go",
+        ".java",
+        ".kt",
+        ".cs",
+        ".cpp",
+        ".c",
+        ".h",
+        ".hpp",
+        ".md",
+        ".mdx",
+        ".markdown",
+        ".toml",
+        ".yaml",
+        ".yml",
+        ".json",
+        ".sql",
+        ".proto",
         ".graphql",
+        ".bash",
+        ".sh",
+        ".zsh",
+        ".ps1",
+        ".conf",
+        ".cfg",
+        ".ini",
+        ".env",
+        ".tf",
+        ".hcl",
+        ".service",
+        ".ora",
+        ".xml",
+        ".properties",
     ]
     .iter()
     .any(|ext| lower.ends_with(ext))
@@ -1197,19 +1543,133 @@ fn table_exists(db: &EmbeddedDatabase, table: &str) -> bool {
 // Handlers — `helios_ask`
 // ---------------------------------------------------------------------------
 
+fn looks_like_fanout_question(q: &str) -> bool {
+    let lower = q.to_ascii_lowercase();
+    [
+        "which ",
+        "what runbook",
+        "what playbook",
+        "which doc",
+        "which page",
+        "where is",
+        "where are",
+        "referenced",
+        "reference ",
+        "uses ",
+        "use ",
+        "mention",
+        "across",
+        "welche",
+        "wo wird",
+        "verwenden",
+        "referenziert",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
 fn ask_handler(db: &EmbeddedDatabase, args: &JsonValue) -> Result<JsonValue, String> {
     let question = arg_str(args, "question")?;
     let mode = arg_str_opt(args, "mode").unwrap_or("answer");
     let budget = arg_budget_tokens(args, 1500);
+    let max_chunks_per_doc = arg_int(args, "max_chunks_per_doc", 2).clamp(1, 10) as usize;
+    let hops = arg_int(args, "hops", 1).clamp(0, 3) as u32;
+    let fanout_limit = if mode == "audit" { 15 } else { 8 };
 
-    let (route, routed_args, result) = if let Some(path) = likely_path_term(question) {
+    // 1. Repository / KB overview -> repo_summary (when code repomap exists) or atlas (prose KB).
+    if looks_like_architecture_question(question) {
+        let has_repomap = table_exists(db, "_hdb_plugin_repomap_cards")
+            && db
+                .query("SELECT 1 FROM _hdb_plugin_repomap_cards LIMIT 1", &[])
+                .is_ok_and(|rows| !rows.is_empty());
+        let (route, routed_args, result) = if has_repomap {
+            let routed_args = json!({
+                "detail": "file_index",
+                "limit": 20,
+                "fields": [
+                    "path",
+                    "pagerank",
+                    "top_symbols",
+                    "repo",
+                    "total_files",
+                    "readmes",
+                    "sample_paths"
+                ],
+                "budget_tokens": budget,
+            });
+            let mut res = repo_summary_handler(db, &routed_args)?;
+            if let Ok(Some(atlas)) = crate::distill::read_kb_atlas(db) {
+                if let Some(obj) = res.as_object_mut() {
+                    obj.insert("atlas".to_string(), atlas);
+                }
+            }
+            ("repo_summary", routed_args, res)
+        } else {
+            let routed_args = json!({ "section": "all", "limit": 12, "budget_tokens": budget });
+            let res = atlas_handler(db, &routed_args)?;
+            ("atlas", routed_args, res)
+        };
+        return finish_ask_response(question, mode, route, routed_args, result, args);
+    }
+
+    // 2. Operational artifact reverse fan-out (`*.yml`, `*.bash`, `--flag`, host FQDN)
+    // unless caller explicitly asked to read a source file's contents.
+    let direct_file_intent = looks_like_direct_file_question(question) && mode == "edit";
+    if !direct_file_intent {
+        if let Ok(Some(fanout)) =
+            crate::doc_search::artifact_fanout_search(db, question, fanout_limit)
+        {
+            if !fanout.references.is_empty()
+                && (looks_like_fanout_question(question) || mode != "edit")
+            {
+                let routed_args = json!({
+                    "query": question,
+                    "limit": fanout_limit,
+                    "budget_tokens": budget,
+                });
+                let evidence: Vec<JsonValue> = fanout.references.iter().take(8).cloned().collect();
+                let summary = format!(
+                    "Found {} document reference(s) and {} resolved target(s) for operational artifact(s): {}.",
+                    fanout.references.len(),
+                    fanout.resolved_targets.len(),
+                    fanout.matched_artifacts.join(", ")
+                );
+                let result = attach_answer_card(
+                    json!({
+                        "matched_artifacts": fanout.matched_artifacts,
+                        "count": fanout.references.len(),
+                        "references": fanout.references,
+                        "resolved_targets": fanout.resolved_targets,
+                    }),
+                    "artifact_fanout",
+                    summary,
+                    evidence,
+                    args,
+                    1500,
+                    Vec::new(),
+                );
+                return finish_ask_response(
+                    question,
+                    mode,
+                    "artifact_fanout",
+                    routed_args,
+                    result,
+                    args,
+                );
+            }
+        }
+    }
+
+    // 3. Explicit path lookup -> file_lookup / doc_lookup (falls through to hybrid_graph if empty).
+    if let Some(path) = likely_path_term(question) {
         let include_content = mode == "edit" || looks_like_direct_file_question(question);
-        let is_doc_path = path.to_ascii_lowercase().ends_with(".md")
+        let is_doc_path = is_markdown_file_path(&path)
             || path.eq_ignore_ascii_case("readme")
             || path.eq_ignore_ascii_case("readme.md");
         let routed_args = json!({
             "path": path.clone(),
             "include_content": include_content,
+            "content_mode": if include_content { "full" } else { "none" },
             "max_matches": 5,
             "budget_tokens": budget,
         });
@@ -1218,30 +1678,18 @@ fn ask_handler(db: &EmbeddedDatabase, args: &JsonValue) -> Result<JsonValue, Str
         } else {
             file_lookup_handler(db, &routed_args)?
         };
-        let route = if is_doc_path {
-            "doc_lookup"
-        } else {
-            "file_lookup"
-        };
-        (route, routed_args, result)
-    } else if looks_like_architecture_question(question) {
-        let routed_args = json!({
-            "detail": "file_index",
-            "limit": 20,
-            "fields": [
-                "path",
-                "pagerank",
-                "top_symbols",
-                "repo",
-                "total_files",
-                "readmes",
-                "sample_paths"
-            ],
-            "budget_tokens": budget,
-        });
-        let result = repo_summary_handler(db, &routed_args)?;
-        ("repo_summary", routed_args, result)
-    } else if let Some(symbol) = likely_symbol_term(question) {
+        if result["count"].as_u64().unwrap_or(0) > 0 {
+            let route = if is_doc_path {
+                "doc_lookup"
+            } else {
+                "file_lookup"
+            };
+            return finish_ask_response(question, mode, route, routed_args, result, args);
+        }
+    }
+
+    // 4. Genuine code identifier -> symbol_card (excluding Markdown headings; falls through if missing).
+    if let Some(symbol) = likely_symbol_term(question) {
         let routed_args = json!({
             "qualified_name": symbol,
             "max_callers": if mode == "audit" { 8 } else { 3 },
@@ -1249,27 +1697,145 @@ fn ask_handler(db: &EmbeddedDatabase, args: &JsonValue) -> Result<JsonValue, Str
             "budget_tokens": budget,
         });
         let result = symbol_card_handler(db, &routed_args)?;
-        if result.get("status").and_then(|v| v.as_str()) == Some("not_found") {
-            let fallback_args = json!({
-                "query": question,
-                "max_sections": 8,
-                "budget_tokens": budget,
-            });
-            let fallback = outline_first_handler(db, &fallback_args)?;
-            ("outline_first", fallback_args, fallback)
-        } else {
-            ("symbol_card", routed_args, result)
+        if result.get("status").and_then(|v| v.as_str()) != Some("not_found") {
+            return finish_ask_response(question, mode, "symbol_card", routed_args, result, args);
         }
-    } else {
-        let routed_args = json!({
-            "query": question,
-            "max_sections": if mode == "audit" { 12 } else { 8 },
-            "budget_tokens": budget,
-        });
-        let result = outline_first_handler(db, &routed_args)?;
-        ("outline_first", routed_args, result)
-    };
+    }
 
+    // 5. Default NL / prose / synthesis route: hybrid BM25 + dense RRF over DocChunks
+    // with per-document diversity + optional non-Markdown code symbol hints.
+    let doc_limit = if mode == "audit" { 10 } else { 6 };
+    let routed_args = json!({
+        "query": question,
+        "limit": doc_limit,
+        "max_chunks_per_doc": max_chunks_per_doc,
+        "hops": hops,
+        "budget_tokens": budget,
+    });
+    let doc_hits =
+        crate::doc_search::hybrid_doc_search(db, question, doc_limit, max_chunks_per_doc, hops)
+            .map_err(|e| format!("hybrid_doc_search failed: {e}"))?;
+
+    let mut evidence: Vec<JsonValue> = Vec::with_capacity(doc_hits.len() + 3);
+    let doc_json: Vec<JsonValue> = doc_hits
+        .into_iter()
+        .map(|h| {
+            let mut item = json!({
+                "node_id": h.node_id,
+                "rel_path": h.rel_path,
+                "source_ref": h.source_ref,
+                "title": h.title,
+                "snippet": h.snippet,
+                "score": ((h.score * 10000.0).round()) / 10000.0,
+            });
+            if let Some(bc) = h.breadcrumb {
+                item["breadcrumb"] = json!(bc);
+            }
+            if let Some(sl) = h.start_line {
+                item["start_line"] = json!(sl);
+            }
+            if let Some(el) = h.end_line {
+                item["end_line"] = json!(el);
+            }
+            if let Some(dm) = h.doc_meta {
+                item["doc_meta"] = dm;
+            }
+            if !h.neighbors.is_empty() {
+                item["neighbors"] = json!(h.neighbors);
+            }
+            let mut ev = json!({
+                "rel_path": item["rel_path"],
+                "title": item["title"],
+                "source_ref": item["source_ref"],
+                "score": item["score"],
+                "snippet": item["snippet"],
+            });
+            if let Some(sl) = item.get("start_line") {
+                ev["start_line"] = sl.clone();
+            }
+            if let Some(dm) = item.get("doc_meta") {
+                ev["doc_meta"] = dm.clone();
+            }
+            evidence.push(ev);
+            item
+        })
+        .collect();
+
+    #[cfg(feature = "wrappers-semantic")]
+    let code_hits: Vec<JsonValue> = if table_exists(db, "_hdb_code_symbols") {
+        let sf_args = json!({
+            "query": question,
+            "k": 3,
+            "budget_tokens": 600,
+        });
+        semantic_filter_handler(db, &sf_args)
+            .ok()
+            .and_then(|v| v.get("matches").and_then(|m| m.as_array()).cloned())
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    #[cfg(not(feature = "wrappers-semantic"))]
+    let code_hits: Vec<JsonValue> = Vec::new();
+
+    for c in code_hits.iter().take(3) {
+        evidence.push(json!({
+            "qualified": c.get("qualified").cloned().unwrap_or(JsonValue::Null),
+            "file": c.get("file").cloned().unwrap_or(JsonValue::Null),
+            "line": c.get("line").cloned().unwrap_or(JsonValue::Null),
+            "signature": c.get("signature").cloned().unwrap_or(JsonValue::Null),
+            "score": c.get("score").cloned().unwrap_or(JsonValue::Null),
+        }));
+    }
+
+    // Legacy fallback if DB has DocSections but zero DocChunks
+    let fallback_sections = if doc_json.is_empty() && code_hits.is_empty() {
+        outline_first_handler(db, &json!({ "query": question, "max_sections": 6 }))
+            .ok()
+            .and_then(|v| v.get("sections").and_then(|s| s.as_array()).cloned())
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    for sec in fallback_sections.iter().take(6) {
+        evidence.push(sec.clone());
+    }
+
+    let summary = format!(
+        "Matched {} documentation chunk(s) and {} code symbol(s) via hybrid BM25+vector RRF search.",
+        doc_json.len(),
+        code_hits.len()
+    );
+    let mut payload = json!({
+        "query": question,
+        "count": doc_json.len() + code_hits.len(),
+        "doc_count": doc_json.len(),
+        "doc_hits": doc_json,
+        "code_hits": code_hits,
+    });
+    if !fallback_sections.is_empty() {
+        payload["sections"] = json!(fallback_sections);
+    }
+    let result = attach_answer_card(
+        payload,
+        "hybrid_graph",
+        summary,
+        evidence,
+        args,
+        1500,
+        Vec::new(),
+    );
+    finish_ask_response(question, mode, "hybrid_graph", routed_args, result, args)
+}
+
+fn finish_ask_response(
+    question: &str,
+    mode: &str,
+    route: &str,
+    routed_args: JsonValue,
+    result: JsonValue,
+    args: &JsonValue,
+) -> Result<JsonValue, String> {
     let evidence = result
         .get("answer_card")
         .and_then(|c| c.get("evidence"))
@@ -1785,36 +2351,128 @@ fn lookup_terms(query: &str) -> Vec<String> {
     out
 }
 
+fn parse_line_range_arg(args: &JsonValue) -> Option<(usize, usize)> {
+    let arr = args.get("line_range")?.as_array()?;
+    let start = arr.first()?.as_u64()? as usize;
+    let end = arr
+        .get(1)
+        .and_then(|v| v.as_u64())
+        .map_or_else(|| start.saturating_add(59), |n| n as usize);
+    let s = start.max(1);
+    let e = end.max(s);
+    Some((s, e))
+}
+
+fn slice_lines_inclusive(content: &str, start_1based: usize, end_1based: usize) -> (String, usize) {
+    let all: Vec<&str> = content.lines().collect();
+    let total = all.len();
+    if total == 0 || start_1based > total {
+        return (String::new(), total);
+    }
+    let s_idx = start_1based.saturating_sub(1).min(total);
+    let e_idx = end_1based.min(total);
+    (all[s_idx..e_idx].join("\n"), total)
+}
+
+fn lookup_effective_doc_meta(db: &EmbeddedDatabase, m: &LookupMatch) -> Option<JsonValue> {
+    crate::frontmatter::lookup_doc_meta(db, &m.path).or_else(|| {
+        if m.source == "docs_md" || is_markdown_file_path(&m.path) {
+            crate::frontmatter::parse_frontmatter(&m.content)
+                .frontmatter
+                .to_compact_json()
+        } else {
+            None
+        }
+    })
+}
+
 fn render_lookup_matches(
+    db: &EmbeddedDatabase,
     matches: Vec<LookupMatch>,
     include_content: bool,
     args: &JsonValue,
     default_budget_tokens: usize,
 ) -> (Vec<JsonValue>, Vec<JsonValue>, Vec<JsonValue>) {
+    let explicit_mode = arg_str_opt(args, "content_mode")
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| matches!(s.as_str(), "none" | "frontmatter" | "excerpt" | "full"));
+    let line_range = parse_line_range_arg(args);
+    let effective_mode = match explicit_mode.as_deref() {
+        Some(m) => m,
+        None if line_range.is_some() => "excerpt",
+        None if include_content => "full",
+        None => "none",
+    };
+
     let mut remaining = budget_bytes(args, default_budget_tokens);
     let mut out = Vec::with_capacity(matches.len());
     let mut evidence = Vec::new();
     let mut omitted = Vec::new();
     for m in matches {
         let bytes = m.content.len();
-        let first_line = m
-            .content
-            .lines()
-            .find(|l| !l.trim().is_empty())
-            .unwrap_or("")
-            .chars()
-            .take(220)
-            .collect::<String>();
+        let line_count = m.content.lines().count();
+        let doc_meta = lookup_effective_doc_meta(db, &m);
         let mut item = json!({
             "path": m.path,
             "source": m.source,
             "kind": m.kind,
             "bytes": bytes,
-            "first_line": first_line,
+            "line_count": line_count,
+            "content_mode": effective_mode,
         });
-        if include_content {
-            let cap = remaining.min(m.content.len());
-            let (snippet, dropped) = shorten_chars(&m.content, cap);
+        if let Some(ref dm) = doc_meta {
+            item["doc_meta"] = dm.clone();
+        }
+        if effective_mode != "frontmatter" {
+            let first_line = m
+                .content
+                .lines()
+                .find(|l| !l.trim().is_empty())
+                .unwrap_or("")
+                .chars()
+                .take(220)
+                .collect::<String>();
+            item["first_line"] = json!(first_line);
+        }
+
+        let raw_slice: Option<String> = match effective_mode {
+            "frontmatter" | "none" => None,
+            "excerpt" => {
+                let (s, e) = if let Some((ls, le)) = line_range {
+                    (ls, le)
+                } else {
+                    let body_start = if m.source == "docs_md" || is_markdown_file_path(&m.path) {
+                        crate::frontmatter::parse_frontmatter(&m.content)
+                            .frontmatter
+                            .body_start_line
+                            .max(1)
+                    } else {
+                        1
+                    };
+                    (body_start, body_start.saturating_add(39))
+                };
+                item["line_range"] = json!([s, e.min(line_count.max(s))]);
+                Some(slice_lines_inclusive(&m.content, s, e).0)
+            }
+            "full" => {
+                if let Some((ls, le)) = line_range {
+                    item["line_range"] = json!([ls, le.min(line_count.max(ls))]);
+                    Some(slice_lines_inclusive(&m.content, ls, le).0)
+                } else {
+                    Some(m.content.clone())
+                }
+            }
+            _ => None,
+        };
+
+        if let Some(text_slice) = raw_slice {
+            let mode_cap = if effective_mode == "excerpt" {
+                remaining.min(1_600)
+            } else {
+                remaining
+            };
+            let cap = mode_cap.min(text_slice.len());
+            let (snippet, dropped) = shorten_chars(&text_slice, cap);
             remaining = remaining.saturating_sub(snippet.len());
             if let Some(obj) = item.as_object_mut() {
                 obj.insert("content".to_string(), JsonValue::String(snippet));
@@ -1825,22 +2483,26 @@ fn render_lookup_matches(
                     "path": item["path"].clone(),
                     "bytes": dropped,
                     "open_with": {
-                        "action": "file_lookup",
+                        "action": "doc_lookup",
                         "args": {
                             "path": item["path"].clone(),
-                            "include_content": true,
-                            "budget_tokens": 8000
+                            "content_mode": "excerpt",
+                            "line_range": [1, 80]
                         }
                     }
                 }));
             }
         }
-        evidence.push(json!({
+        let mut ev = json!({
             "path": item["path"].clone(),
             "source": item["source"].clone(),
             "kind": item["kind"].clone(),
             "bytes": item["bytes"].clone(),
-        }));
+        });
+        if let Some(ref dm) = doc_meta {
+            ev["doc_meta"] = dm.clone();
+        }
+        evidence.push(ev);
         out.push(item);
     }
     (out, evidence, omitted)
@@ -1905,7 +2567,8 @@ fn file_lookup_handler(db: &EmbeddedDatabase, args: &JsonValue) -> Result<JsonVa
         }
     }
 
-    let (items, evidence, omitted) = render_lookup_matches(matches, include_content, args, 1200);
+    let (items, evidence, omitted) =
+        render_lookup_matches(db, matches, include_content, args, 1200);
     let count = items.len();
     let summary = if count == 0 {
         "No ingested file path matched; try a repo-relative path or run ingest.".to_string()
@@ -1971,8 +2634,52 @@ fn doc_lookup_handler(db: &EmbeddedDatabase, args: &JsonValue) -> Result<JsonVal
     }
 
     if matches.is_empty() && path.is_none() {
+        let q = query.unwrap_or_default();
+        if let Ok(dhits) = crate::doc_search::hybrid_doc_search(db, q, max_matches as usize, 2, 1) {
+            if !dhits.is_empty() {
+                let fallback_items: Vec<JsonValue> = dhits
+                    .into_iter()
+                    .map(|h| {
+                        let mut v = json!({
+                            "rel_path": h.rel_path,
+                            "source_ref": h.source_ref,
+                            "title": h.title,
+                            "snippet": h.snippet,
+                            "score": h.score,
+                        });
+                        if let Some(dm) = h.doc_meta {
+                            v["doc_meta"] = dm;
+                        }
+                        if let Some(sl) = h.start_line {
+                            v["start_line"] = json!(sl);
+                        }
+                        v
+                    })
+                    .collect();
+                let evidence = fallback_items.iter().take(8).cloned().collect::<Vec<_>>();
+                let fallback_count = fallback_items.len();
+                let payload = json!({
+                    "path": path,
+                    "query": query,
+                    "count": fallback_count,
+                    "matches": fallback_items,
+                    "search_fallback": "hybrid_graph",
+                });
+                return Ok(attach_answer_card(
+                    payload,
+                    "doc_lookup",
+                    format!(
+                        "No exact doc path matched; returned {fallback_count} hybrid documentation matches."
+                    ),
+                    evidence,
+                    args,
+                    1200,
+                    Vec::new(),
+                ));
+            }
+        }
         let fallback_args = json!({
-            "query": query.unwrap_or_default(),
+            "query": q,
             "max_sections": max_matches,
             "budget_tokens": arg_budget_tokens(args, 1200),
         });
@@ -2001,7 +2708,8 @@ fn doc_lookup_handler(db: &EmbeddedDatabase, args: &JsonValue) -> Result<JsonVal
         ));
     }
 
-    let (items, evidence, omitted) = render_lookup_matches(matches, include_content, args, 1200);
+    let (items, evidence, omitted) =
+        render_lookup_matches(db, matches, include_content, args, 1200);
     let count = items.len();
     let summary = if count == 0 {
         "No ingested documentation matched; try a repo-relative path or run ingest.".to_string()
@@ -2045,6 +2753,7 @@ fn outline_first_handler(db: &EmbeddedDatabase, args: &JsonValue) -> Result<Json
             edge_kinds: Vec::new(),
             direction: Direction::Both,
             limit: max_sections,
+            ..Default::default()
         };
         let hits = db
             .graph_rag_search(&opts)
@@ -2064,12 +2773,20 @@ fn outline_first_handler(db: &EmbeddedDatabase, args: &JsonValue) -> Result<Json
                             head.chars().take(200).collect::<String>()
                         })
                         .unwrap_or_default();
-                    json!({
+                    let mut item = json!({
                         "section_id": h.node_id,
                         "title": h.title,
                         "summary": summary,
                         "source": h.source_ref,
-                    })
+                    });
+                    if let Some(sref) = h.source_ref.as_deref() {
+                        if let Some(dm) =
+                            crate::frontmatter::lookup_doc_meta_for_source_ref(db, sref)
+                        {
+                            item["doc_meta"] = dm;
+                        }
+                    }
+                    item
                 })
                 .collect()
         } else {
@@ -2081,11 +2798,15 @@ fn outline_first_handler(db: &EmbeddedDatabase, args: &JsonValue) -> Result<Json
         .iter()
         .take(8)
         .filter_map(|s| {
-            Some(json!({
+            let mut ev = json!({
                 "section_id": s.get("section_id")?.clone(),
                 "title": s.get("title").cloned().unwrap_or(JsonValue::Null),
                 "source": s.get("source").cloned().unwrap_or(JsonValue::Null),
-            }))
+            });
+            if let Some(dm) = s.get("doc_meta") {
+                ev["doc_meta"] = dm.clone();
+            }
+            Some(ev)
         })
         .collect::<Vec<_>>();
     let payload = json!({ "query": query, "count": sections.len(), "sections": sections });
@@ -2236,29 +2957,43 @@ fn doc_drill_handler(db: &EmbeddedDatabase, args: &JsonValue) -> Result<JsonValu
                 "open_with": { "action": "doc_drill", "args": { "section_id": section_id, "budget_tokens": 12000 } }
             }));
         }
-        chunks.push(json!({
+        let mut chunk_obj = json!({
             "chunk_id": chunk_id,
             "text": text,
             "source": source,
-        }));
+        });
+        if let Some(dm) = crate::frontmatter::lookup_doc_meta_for_source_ref(
+            db,
+            chunk_obj["source"].as_str().unwrap_or(""),
+        ) {
+            chunk_obj["doc_meta"] = dm;
+        }
+        chunks.push(chunk_obj);
     }
     let evidence = chunks
         .iter()
         .take(8)
         .filter_map(|c| {
-            Some(json!({
+            let mut ev = json!({
                 "chunk_id": c.get("chunk_id")?.clone(),
                 "source": c.get("source").cloned().unwrap_or(JsonValue::Null),
-            }))
+            });
+            if let Some(dm) = c.get("doc_meta") {
+                ev["doc_meta"] = dm.clone();
+            }
+            Some(ev)
         })
         .collect::<Vec<_>>();
 
-    let payload = json!({
+    let mut payload = json!({
         "section_id": section_id,
         "title": title,
         "count": chunks.len(),
         "chunks": chunks,
     });
+    if let Some(first_dm) = chunks.first().and_then(|c| c.get("doc_meta")) {
+        payload["doc_meta"] = first_dm.clone();
+    }
     Ok(attach_answer_card(
         payload,
         "doc_drill",
@@ -2287,19 +3022,6 @@ struct SemanticSymbolMeta {
     path: String,
     line_start: i64,
     signature: String,
-}
-
-#[cfg(all(feature = "wrappers-semantic", feature = "code-embed"))]
-fn cached_fast_embedder() -> Result<&'static heliosdb_nano::code_graph::embed::FastEmbedder, String>
-{
-    use heliosdb_nano::code_graph::embed::FastEmbedder;
-    static EMBEDDER: std::sync::OnceLock<Result<FastEmbedder, String>> = std::sync::OnceLock::new();
-    let res = EMBEDDER
-        .get_or_init(|| FastEmbedder::try_default().map_err(|e| format!("fastembed init: {e}")));
-    match res {
-        Ok(embedder) => Ok(embedder),
-        Err(err) => Err(err.clone()),
-    }
 }
 
 #[cfg(all(feature = "wrappers-semantic", feature = "code-embed"))]
@@ -2382,6 +3104,8 @@ fn load_filtered_symbols(
             if !lang.eq_ignore_ascii_case(wl) {
                 continue;
             }
+        } else if lang.eq_ignore_ascii_case("markdown") || is_markdown_file_path(path) {
+            continue;
         }
         let kind = tuple_str(row, 4);
         if let Some(wk) = where_kind {
@@ -2517,11 +3241,10 @@ fn try_vector_semantic_filter(
     query: &str,
     k: usize,
 ) -> Option<(bool, Vec<JsonValue>)> {
-    use heliosdb_nano::code_graph::embed::Embedder;
-
     let idx = crate::semantic_index::open_symbol_vector_index(db).ok()??;
-    let embedder = cached_fast_embedder().ok()?;
-    let qvec = embedder.embed(query).ok()??;
+    let preset = crate::embedder::load_kb_embed_model(db);
+    let embedder = crate::embedder::cached_embedder(preset).ok()?;
+    let qvec = embedder.embed_query(query).ok()?;
     let ef = (k * 8).max(64);
     let hits = match idx.search_filtered(&qvec, k, ef, |id| allowed.contains_key(&id)) {
         Ok(h) => h,
@@ -2652,22 +3375,153 @@ fn semantic_filter_handler(db: &EmbeddedDatabase, args: &JsonValue) -> Result<Js
 }
 
 // ---------------------------------------------------------------------------
+// Handlers — `helios_atlas` / `helios_doc_drift`
+// ---------------------------------------------------------------------------
+
+fn atlas_handler(db: &EmbeddedDatabase, args: &JsonValue) -> Result<JsonValue, String> {
+    let section = arg_str_opt(args, "section")
+        .unwrap_or("all")
+        .to_ascii_lowercase();
+    let limit = arg_int(args, "limit", 12).clamp(1, 50) as usize;
+
+    let atlas = match crate::distill::read_kb_atlas(db) {
+        Ok(Some(a)) => a,
+        _ => {
+            crate::distill::build_kb_atlas(db).map_err(|e| format!("build_kb_atlas failed: {e}"))?
+        }
+    };
+
+    let take_arr = |key: &str| -> JsonValue {
+        let arr = atlas
+            .get(key)
+            .and_then(|v| v.as_array())
+            .map(|items| items.iter().take(limit).cloned().collect::<Vec<_>>())
+            .unwrap_or_default();
+        JsonValue::Array(arr)
+    };
+
+    let mut payload = json!({
+        "generated_at": atlas.get("generated_at").cloned().unwrap_or(json!(0)),
+        "counts": atlas.get("counts").cloned().unwrap_or(json!({})),
+    });
+    match section.as_str() {
+        "docs" => payload["top_doc_hubs"] = take_arr("top_doc_hubs"),
+        "artifacts" => payload["top_artifacts"] = take_arr("top_artifacts"),
+        "code" => payload["top_code_hubs"] = take_arr("top_code_hubs"),
+        "clusters" => payload["directory_clusters"] = take_arr("directory_clusters"),
+        _ => {
+            payload["top_doc_hubs"] = take_arr("top_doc_hubs");
+            payload["top_artifacts"] = take_arr("top_artifacts");
+            payload["top_code_hubs"] = take_arr("top_code_hubs");
+            payload["directory_clusters"] = take_arr("directory_clusters");
+        }
+    }
+
+    let mut evidence = Vec::new();
+    if let Some(arr) = payload["top_doc_hubs"].as_array() {
+        for item in arr.iter().take(5) {
+            evidence.push(item.clone());
+        }
+    }
+    if let Some(arr) = payload["top_artifacts"].as_array() {
+        for item in arr.iter().take(5) {
+            evidence.push(item.clone());
+        }
+    }
+
+    let counts = &payload["counts"];
+    let summary = format!(
+        "KB Atlas: {} doc(s), {} artifact(s), {} code symbol(s).",
+        counts["doc_files"].as_u64().unwrap_or(0),
+        counts["artifacts"].as_u64().unwrap_or(0),
+        counts["code_symbols"].as_u64().unwrap_or(0),
+    );
+    Ok(attach_answer_card(
+        payload,
+        "atlas",
+        summary,
+        evidence,
+        args,
+        1200,
+        Vec::new(),
+    ))
+}
+
+fn doc_drift_handler(db: &EmbeddedDatabase, args: &JsonValue) -> Result<JsonValue, String> {
+    let limit = arg_int(args, "limit", 25).clamp(1, 200) as usize;
+    let path_prefix = arg_str_opt(args, "path_prefix");
+    let report = crate::drift::detect_doc_drift(db, limit, path_prefix)
+        .map_err(|e| format!("detect_doc_drift failed: {e}"))?;
+
+    let items: Vec<JsonValue> = report
+        .stale_docs
+        .iter()
+        .filter_map(|item| serde_json::to_value(item).ok())
+        .collect();
+    let evidence = items.iter().take(8).cloned().collect();
+    let summary = format!(
+        "Checked {} document(s) across {} code/artifact link(s): {} potentially stale doc link(s).",
+        report.docs_checked,
+        report.links_checked,
+        items.len()
+    );
+    let payload = json!({
+        "docs_checked": report.docs_checked,
+        "links_checked": report.links_checked,
+        "stale_count": items.len(),
+        "stale_docs": items,
+    });
+    Ok(attach_answer_card(
+        payload,
+        "doc_drift",
+        summary,
+        evidence,
+        args,
+        1500,
+        Vec::new(),
+    ))
+}
+
+// ---------------------------------------------------------------------------
 // Handlers — `helios_git_summary`
 // ---------------------------------------------------------------------------
 
 fn git_summary_handler(db: &EmbeddedDatabase, args: &JsonValue) -> Result<JsonValue, String> {
     use heliosdb_nano::code_graph::AsOfRef;
 
-    let commit_a = arg_str(args, "commit_a")?;
-    let commit_b = arg_str(args, "commit_b")?;
-    let at_a = AsOfRef::commit(commit_a);
-    let at_b = AsOfRef::commit(commit_b);
+    let branch_a = arg_str_opt(args, "branch_a")
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let branch_b = arg_str_opt(args, "branch_b")
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let commit_a = arg_str_opt(args, "commit_a")
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let commit_b = arg_str_opt(args, "commit_b")
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
 
-    // Path filter: explicit list, or fall back to the whole tree
-    // (one diff per changed file). For the whole-tree case we
-    // intersect with files that have any symbol activity between A
-    // and B — pulling the union of file_path from _hdb_code_files
-    // would over-shoot for a typical PR.
+    let (at_a, ref_a_label) = if let Some(ba) = branch_a {
+        let sb = crate::kb::sanitize_branch_name(ba).map_err(|e| e.to_string())?;
+        (AsOfRef::branch(sb.clone()), format!("branch:{sb}"))
+    } else if let Some(ca) = commit_a {
+        (AsOfRef::commit(ca), format!("commit:{ca}"))
+    } else {
+        return Err("git_summary requires `commit_a` or `branch_a`".to_string());
+    };
+
+    let (at_b, ref_b_label) = if let Some(bb) = branch_b {
+        let sb = crate::kb::sanitize_branch_name(bb).map_err(|e| e.to_string())?;
+        (AsOfRef::branch(sb.clone()), format!("branch:{sb}"))
+    } else if let Some(cb) = commit_b {
+        (AsOfRef::commit(cb), format!("commit:{cb}"))
+    } else {
+        (AsOfRef::now(), "now".to_string())
+    };
+
+    // Path filter: explicit list, or union `_hdb_code_files.path` across active
+    // DB and any referenced CoW branches so branch-added/removed files appear.
     let paths: Vec<String> = match args.get("paths") {
         Some(JsonValue::Array(arr)) => arr
             .iter()
@@ -2677,13 +3531,39 @@ fn git_summary_handler(db: &EmbeddedDatabase, args: &JsonValue) -> Result<JsonVa
     };
 
     let targets: Vec<String> = if paths.is_empty() {
-        // Whole-tree mode: enumerate file paths in the current KB.
-        // For a "git diff"-style summary the agent usually knows
-        // which paths to ask about; whole-tree is an escape hatch.
-        let rows = db
-            .query("SELECT path FROM _hdb_code_files ORDER BY path", &[])
-            .map_err(|e| format!("file list failed: {e}"))?;
-        rows.iter().map(|r| tuple_str(r, 0)).collect()
+        let mut set: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        if let Ok(rows) = db.query("SELECT path FROM _hdb_code_files ORDER BY path", &[]) {
+            for r in &rows {
+                let p = tuple_str(r, 0);
+                if !p.is_empty() {
+                    set.insert(p);
+                }
+            }
+        }
+        for side in [&at_a, &at_b] {
+            if let AsOfRef::Branch(ref b) = side {
+                if let Ok(rows) = crate::kb::with_branch_scope_str(db, Some(b), || {
+                    db.query("SELECT path FROM _hdb_code_files ORDER BY path", &[])
+                        .map_err(|e| format!("branch `{b}` file list failed: {e}"))
+                }) {
+                    for r in &rows {
+                        let p = tuple_str(r, 0);
+                        if !p.is_empty() {
+                            set.insert(p);
+                        }
+                    }
+                }
+            }
+        }
+        if set.is_empty() {
+            // Surface the underlying error if `_hdb_code_files` is genuinely absent.
+            let rows = db
+                .query("SELECT path FROM _hdb_code_files ORDER BY path", &[])
+                .map_err(|e| format!("file list failed: {e}"))?;
+            rows.iter().map(|r| tuple_str(r, 0)).collect()
+        } else {
+            set.into_iter().collect()
+        }
     } else {
         paths
     };
@@ -2717,12 +3597,6 @@ fn git_summary_handler(db: &EmbeddedDatabase, args: &JsonValue) -> Result<JsonVa
                 "line_b": row.line_b,
             }));
         }
-
-        // Note: `signature_changed` is reserved for the Phase 2
-        // body-diff aggregation pass — Layer 2 ships with ast_diff
-        // alone (Added / Removed / Moved). Body-diff per moved symbol
-        // would add ~one round-trip per row; defer until the bench
-        // shows it useful.
     }
 
     let evidence = added
@@ -2732,9 +3606,9 @@ fn git_summary_handler(db: &EmbeddedDatabase, args: &JsonValue) -> Result<JsonVa
         .take(12)
         .cloned()
         .collect::<Vec<_>>();
-    let payload = json!({
-        "commit_a": commit_a,
-        "commit_b": commit_b,
+    let mut payload = json!({
+        "ref_a": ref_a_label,
+        "ref_b": ref_b_label,
         "scanned_paths": targets.len(),
         "skipped_paths": errors_seen,
         "added": added,
@@ -2742,11 +3616,23 @@ fn git_summary_handler(db: &EmbeddedDatabase, args: &JsonValue) -> Result<JsonVa
         "moved": moved,
         "signature_changed": signature_changed,
     });
+    if let Some(ca) = commit_a {
+        payload["commit_a"] = json!(ca);
+    }
+    if let Some(cb) = commit_b {
+        payload["commit_b"] = json!(cb);
+    }
+    if let Some(ba) = branch_a {
+        payload["branch_a"] = json!(ba);
+    }
+    if let Some(bb) = branch_b {
+        payload["branch_b"] = json!(bb);
+    }
     Ok(attach_answer_card(
         payload,
         "git_summary",
         format!(
-            "Scanned {} paths and returned structural AST changes.",
+            "Scanned {} paths between {ref_a_label} and {ref_b_label} and returned structural AST changes.",
             targets.len()
         ),
         evidence,
@@ -2801,25 +3687,29 @@ fn symbol_card_handler(db: &EmbeddedDatabase, args: &JsonValue) -> Result<JsonVa
     let q_lower = qualified.to_ascii_lowercase();
     let suffix_colon = format!("::{qualified}");
     let suffix_dot = format!(".{qualified}");
-    let Some(def) = defs.into_iter().min_by_key(|d| {
-        let tier: u8 = if d.qualified == qualified {
-            0
-        } else if d.qualified.ends_with(&suffix_colon)
-            || d.qualified.ends_with(&suffix_dot)
-            || (!d.qualified.is_empty()
-                && (qualified.ends_with(&format!("::{}", d.qualified))
-                    || qualified.ends_with(&format!(".{}", d.qualified))))
-        {
-            1
-        } else if d.qualified.to_ascii_lowercase().contains(&q_lower)
-            || d.path.to_ascii_lowercase().contains(&q_lower)
-        {
-            2
-        } else {
-            3
-        };
-        (tier, d.qualified.len(), d.path.clone(), d.line)
-    }) else {
+    let Some(def) = defs
+        .into_iter()
+        .filter(|d| !is_markdown_file_path(&d.path))
+        .min_by_key(|d| {
+            let tier: u8 = if d.qualified == qualified {
+                0
+            } else if d.qualified.ends_with(&suffix_colon)
+                || d.qualified.ends_with(&suffix_dot)
+                || (!d.qualified.is_empty()
+                    && (qualified.ends_with(&format!("::{}", d.qualified))
+                        || qualified.ends_with(&format!(".{}", d.qualified))))
+            {
+                1
+            } else if d.qualified.to_ascii_lowercase().contains(&q_lower)
+                || d.path.to_ascii_lowercase().contains(&q_lower)
+            {
+                2
+            } else {
+                3
+            };
+            (tier, d.qualified.len(), d.path.clone(), d.line)
+        })
+    else {
         let payload = json!({
             "status": "not_found",
             "query": qualified,

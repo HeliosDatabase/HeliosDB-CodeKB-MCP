@@ -4,6 +4,18 @@ Format roughly follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 versions track [Semantic Versioning](https://semver.org/spec/v2.0.0.html) on the
 plugin's CLI + MCP-tool contract, NOT on the embedded engine version.
 
+## [0.4.0] — 2026-12-17
+
+### Added
+- **Engine Upgrade to `heliosdb-nano >=5.3.1, <6` (`5.3.1`) & Upstream Consolidation:** Dropped the temporary `ha-tier1` feature flag, direct `tokenizers` dependency workaround, pre-`ALTER TABLE body_vec` bootstrap hack on `main`, and manual `TRUNCATE _hdb_code_files CASCADE` workaround now that all fixes live in `HeliosDB-Nano v5.3.1`. Added native `tree-sitter-bash` AST symbol/call/source extraction for `.sh` / `.bash` / `.zsh` scripts alongside `Artifact` resolution.
+- **Zero-Copy Git Worktree & CoW Branch Views:** Added `ingest --branch <NAME|auto> [--from-branch main] [--reset-branch] [--git-base <REF>] [--kb <PATH>]` with automatic linked `git worktree` detection (`--git-common-dir`), Git branch name sanitization, branch-scoped persistent PQ-HNSW vector indexes (`symbol_vec_index_id_for_branch`, `doc_chunk_vec_index_id_for_branch`) and BM25 caches, optional `branch` scoping across all plugin wrappers + Nano 5.3.1 `helios_lsp_*` / `helios_graphrag_search` tools, cross-branch `helios_ast_diff` / `helios_git_summary(branch_a, branch_b)`, and CLI `--branch` inspection on `status`, `doctor`, `emit-agents-md`, and `drift` (plus read-only `branch_list` / `branch_diff` on standard & mega-tool profiles).
+- **Contextual Prose & Hybrid Ask Routing (`helios_ask` v2):** Routes natural-language and prose questions directly to RRF hybrid BM25 + dense vector search (`DOC_CHUNK_VEC_INDEX_ID = 0xC0DE_0002`) with `max_chunks_per_doc` diversity, separates Markdown headings from code symbol cards, tightens `likely_symbol_term`, and enforces a hard 24 KiB payload byte budget on `helios.answer_card.v1` responses.
+- **Inherited YAML Frontmatter (`doc_meta`) & Bounded Lookup Modes:** Strips leading `--- ... ---` frontmatter from Markdown before chunking (`chunk:0` is never spent on raw metadata), persists fields into `_hdb_plugin_doc_meta`, attaches `doc_meta` to evidence items automatically, and adds `content_mode` (`none | frontmatter | excerpt | full`) and `line_range` (`[start, end]`) to `helios_doc_lookup` and `helios_file_lookup`.
+- **Breadcrumb Contextual Chunking & Virtual Artifact Graph:** Fence-aware Markdown splitter prepends deterministic `[Doc Title | H1 | H2 | artifacts: ...]` headers and builds `Artifact` (`*.yml`, `*.bash`, `--flag`, `schema.table`, host/URL), `REFERENCES_ARTIFACT`, `DOC_LINKS_TO`, and cross-repo `RESOLVES_TO` edges for 1-call reverse fan-out (`artifact_fanout`).
+- **KB Atlas & `emit-agents-md`:** Unified PageRank over `DocSection + DocChunk + Artifact + CodeSymbol` nodes exposed via `helios(action="atlas")` and `heliosdb-codekb-mcp emit-agents-md`.
+- **Stale-Doc Drift Detection (`helios(action="doc_drift")` & `drift`):** Intersects `REFERENCES_ARTIFACT -> RESOLVES_TO`, `MENTIONS`, and `_hdb_plugin_file_provenance` timestamps to flag docs lagging scripts or code symbols.
+- **Enterprise & Multilingual Hardening:** `--embed-model` presets (`bge-small-en-v1.5`, `bge-small-en-v1.5-q`, `multilingual-e5-small`, `paraphrase-multilingual-minilm-l12-v2`), deterministic `XDG_CACHE_HOME` model cache, non-Git `.gitignore` + `.heliosignore`, >64 KiB data-blob & lockfile skip (`--include-data-files`, `--max-data-file-bytes`), `--mode hybrid` multi-repo prune protection, `doctor --hygiene`, and portable `manylinux_2_28` (`glibc 2.28`) / `-static-libstdc++` Linux release builds.
+
 ## [0.3.0] — 2026-12-10
 
 Engine upgrade from `heliosdb-nano 3.36.1` to `heliosdb-nano 5.0.0`, persistent

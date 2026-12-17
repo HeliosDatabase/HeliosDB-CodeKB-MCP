@@ -66,7 +66,7 @@ const REPOMAP_CARDS_TABLE: &str = "_hdb_plugin_repomap_cards";
 // DDL — kept idempotent so re-running doesn't break on existing schema.
 // ---------------------------------------------------------------------------
 
-fn ensure_tables(db: &EmbeddedDatabase) -> Result<()> {
+pub(crate) fn ensure_tables(db: &EmbeddedDatabase) -> Result<()> {
     db.execute(&format!(
         "CREATE TABLE IF NOT EXISTS {SYMBOL_CARDS_TABLE} (
             qualified    TEXT PRIMARY KEY,
@@ -76,16 +76,22 @@ fn ensure_tables(db: &EmbeddedDatabase) -> Result<()> {
          )"
     ))
     .with_context(|| format!("create {SYMBOL_CARDS_TABLE}"))?;
-    // Phase 2 column — best-effort add; engine ALTER TABLE IF NOT
-    // EXISTS keeps re-runs cheap and lets the heuristic-only path
-    // co-exist with the LLM-distill path. Older binaries see the
-    // column as NULL and ignore it.
-    let _ = db.execute(&format!(
-        "ALTER TABLE {SYMBOL_CARDS_TABLE} ADD COLUMN IF NOT EXISTS llm_summary TEXT"
-    ));
-    let _ = db.execute(&format!(
-        "ALTER TABLE {SYMBOL_CARDS_TABLE} ADD COLUMN IF NOT EXISTS llm_model TEXT"
-    ));
+    // Phase 2 column — best-effort add; avoid running ALTER TABLE when the
+    // columns are already present (clean no-op on CoW branches too).
+    if db
+        .query(
+            &format!("SELECT llm_summary, llm_model FROM {SYMBOL_CARDS_TABLE} LIMIT 1"),
+            &[],
+        )
+        .is_err()
+    {
+        let _ = db.execute(&format!(
+            "ALTER TABLE {SYMBOL_CARDS_TABLE} ADD COLUMN IF NOT EXISTS llm_summary TEXT"
+        ));
+        let _ = db.execute(&format!(
+            "ALTER TABLE {SYMBOL_CARDS_TABLE} ADD COLUMN IF NOT EXISTS llm_model TEXT"
+        ));
+    }
     db.execute(&format!(
         "CREATE TABLE IF NOT EXISTS {REPOMAP_CARDS_TABLE} (
             path         TEXT PRIMARY KEY,
@@ -167,14 +173,23 @@ pub fn build_symbol_cards(db: &EmbeddedDatabase) -> Result<DistillStats> {
         )
         .context("fetch _hdb_code_symbols")?;
     let file_rows = db
-        .query("SELECT node_id, path FROM _hdb_code_files", &[])
+        .query(
+            "SELECT node_id, path, COALESCE(lang, '') FROM _hdb_code_files",
+            &[],
+        )
+        .or_else(|_| db.query("SELECT node_id, path FROM _hdb_code_files", &[]))
         .context("fetch _hdb_code_files")?;
     let file_path: HashMap<i64, String> = file_rows
         .iter()
         .filter_map(|r| {
             let id = tuple_int(r, 0)?;
             let p = tuple_str(r, 1);
-            if p.is_empty() {
+            let lang = tuple_str(r, 2);
+            let is_md = lang.eq_ignore_ascii_case("markdown")
+                || p.to_ascii_lowercase().ends_with(".md")
+                || p.to_ascii_lowercase().ends_with(".markdown")
+                || p.to_ascii_lowercase().ends_with(".mdx");
+            if p.is_empty() || is_md {
                 None
             } else {
                 Some((id, p))
@@ -795,7 +810,7 @@ fn tuple_int(row: &heliosdb_nano::Tuple, idx: usize) -> Option<i64> {
 /// Hex-encoded short stable hash of the input. Uses a tiny FNV-1a
 /// implementation — we don't ship blake3 as a direct dep, and the
 /// hash is for idempotency comparison only (not cryptographic).
-fn blake_hex(input: &str) -> String {
+pub(crate) fn blake_hex(input: &str) -> String {
     // FNV-1a 64-bit, then hex.
     let mut hash: u64 = 0xcbf29ce484222325;
     for b in input.as_bytes() {
@@ -1381,6 +1396,501 @@ fn call_ollama(
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
+
+pub(crate) fn ensure_atlas_table(db: &EmbeddedDatabase) -> anyhow::Result<()> {
+    db.execute(
+        "CREATE TABLE IF NOT EXISTS _hdb_plugin_atlas (\
+            id           INT PRIMARY KEY, \
+            generated_at BIGINT NOT NULL, \
+            atlas_json   TEXT NOT NULL\
+        )",
+    )?;
+    Ok(())
+}
+
+pub fn build_kb_atlas(db: &EmbeddedDatabase) -> anyhow::Result<serde_json::Value> {
+    use std::collections::{BTreeMap, HashMap, HashSet};
+
+    ensure_atlas_table(db)?;
+    let _ = heliosdb_nano::graph_rag::schema::ensure_tables(db);
+
+    let v_str = |v: Option<&Value>| match v {
+        Some(Value::String(s)) => Some(s.clone()),
+        _ => None,
+    };
+    let v_i64 = |v: Option<&Value>| match v {
+        Some(Value::Int8(n)) => Some(*n),
+        Some(Value::Int4(n)) => Some(i64::from(*n)),
+        _ => None,
+    };
+
+    #[derive(Clone)]
+    struct GNode {
+        id: i64,
+        kind: String,
+        source_ref: String,
+        title: String,
+        text: String,
+    }
+
+    let mut nodes: Vec<GNode> = Vec::new();
+    let mut node_by_id: HashMap<i64, usize> = HashMap::new();
+    if let Ok(rows) = db.query(
+        "SELECT node_id, node_kind, COALESCE(source_ref, ''), COALESCE(title, ''), COALESCE(text, '') FROM _hdb_graph_nodes",
+        &[],
+    ) {
+        for r in rows {
+            if let (Some(id), Some(kind), Some(src), Some(title), Some(text)) = (
+                v_i64(r.values.first()),
+                v_str(r.values.get(1)),
+                v_str(r.values.get(2)),
+                v_str(r.values.get(3)),
+                v_str(r.values.get(4)),
+            ) {
+                let idx = nodes.len();
+                node_by_id.insert(id, idx);
+                nodes.push(GNode {
+                    id,
+                    kind,
+                    source_ref: src,
+                    title,
+                    text,
+                });
+            }
+        }
+    }
+
+    let mut edge_list: Vec<(i64, i64, String)> = Vec::new();
+    if let Ok(rows) = db.query(
+        "SELECT from_node, to_node, edge_kind FROM _hdb_graph_edges",
+        &[],
+    ) {
+        for r in rows {
+            if let (Some(f), Some(t), Some(k)) = (
+                v_i64(r.values.first()),
+                v_i64(r.values.get(1)),
+                v_str(r.values.get(2)),
+            ) {
+                edge_list.push((f, t, k));
+            }
+        }
+    }
+
+    let mut node_ids: Vec<i64> = nodes.iter().map(|n| n.id).collect();
+    node_ids.sort_unstable();
+    let mut out_edges_for_pr: HashMap<i64, Vec<i64>> = HashMap::new();
+    let mut in_deg: HashMap<i64, usize> = HashMap::new();
+    let mut out_deg: HashMap<i64, usize> = HashMap::new();
+    let mut artifact_ref_sources: HashMap<i64, HashSet<String>> = HashMap::new();
+    let mut resolves_to_map: HashMap<i64, Vec<String>> = HashMap::new();
+
+    for (f, t, kind) in &edge_list {
+        out_edges_for_pr.entry(*f).or_default().push(*t);
+        *out_deg.entry(*f).or_insert(0) += 1;
+        *in_deg.entry(*t).or_insert(0) += 1;
+        if kind == "REFERENCES_ARTIFACT" {
+            if let Some(&fidx) = node_by_id.get(f) {
+                if let Some(rel) =
+                    crate::frontmatter::parse_doc_rel_path_from_source_ref(&nodes[fidx].source_ref)
+                {
+                    artifact_ref_sources
+                        .entry(*t)
+                        .or_default()
+                        .insert(rel.to_string());
+                }
+            }
+        } else if kind == "RESOLVES_TO" {
+            if let Some(&tidx) = node_by_id.get(t) {
+                let label = if !nodes[tidx].text.is_empty() && nodes[tidx].kind == "CodeFile" {
+                    nodes[tidx].text.clone()
+                } else if !nodes[tidx].title.is_empty() {
+                    nodes[tidx].title.clone()
+                } else {
+                    nodes[tidx].source_ref.clone()
+                };
+                resolves_to_map.entry(*f).or_default().push(label);
+            }
+        }
+    }
+
+    let (pr_scores, _, _) = pagerank(&node_ids, &out_edges_for_pr, 20, 0.85, 1e-6);
+
+    // Optional frontmatter metadata per doc file
+    type DocMetaSummary = (Option<String>, Option<String>, Option<String>);
+    let mut doc_meta_map: HashMap<String, DocMetaSummary> = HashMap::new();
+    if db
+        .query("SELECT 1 FROM _hdb_plugin_doc_meta LIMIT 1", &[])
+        .is_ok()
+    {
+        if let Ok(rows) = db.query(
+            "SELECT rel_path, title, source_url, updated_at FROM _hdb_plugin_doc_meta",
+            &[],
+        ) {
+            for r in rows {
+                if let Some(rel) = v_str(r.values.first()) {
+                    doc_meta_map.insert(
+                        rel,
+                        (
+                            v_str(r.values.get(1)),
+                            v_str(r.values.get(2)),
+                            v_str(r.values.get(3)),
+                        ),
+                    );
+                }
+            }
+        }
+    }
+
+    // Aggregate per-doc scores and degrees
+    #[derive(Default)]
+    struct DocAgg {
+        score: f64,
+        chunks: usize,
+        in_degree: usize,
+        out_degree: usize,
+        fallback_title: Option<String>,
+    }
+    let mut doc_aggs: BTreeMap<String, DocAgg> = BTreeMap::new();
+    let mut doc_sections = 0u64;
+    let mut doc_chunks = 0u64;
+    let mut artifact_count = 0u64;
+    let mut code_symbol_nodes = 0u64;
+    let mut doc_link_count = 0u64;
+    let mut artifact_ref_count = 0u64;
+    let mut resolved_artifact_count = 0u64;
+
+    for (_, _, k) in &edge_list {
+        match k.as_str() {
+            "DOC_LINKS_TO" => doc_link_count += 1,
+            "REFERENCES_ARTIFACT" => artifact_ref_count += 1,
+            "RESOLVES_TO" => resolved_artifact_count += 1,
+            _ => {}
+        }
+    }
+
+    for n in &nodes {
+        match n.kind.as_str() {
+            "DocSection" => doc_sections += 1,
+            "DocChunk" => {
+                doc_chunks += 1;
+                if let Some(rel) =
+                    crate::frontmatter::parse_doc_rel_path_from_source_ref(&n.source_ref)
+                {
+                    let e = doc_aggs.entry(rel.to_string()).or_default();
+                    e.score += pr_scores.get(&n.id).copied().unwrap_or(0.0);
+                    e.chunks += 1;
+                    e.in_degree += in_deg.get(&n.id).copied().unwrap_or(0);
+                    e.out_degree += out_deg.get(&n.id).copied().unwrap_or(0);
+                    if e.fallback_title.is_none() && !n.title.is_empty() {
+                        e.fallback_title = Some(n.title.clone());
+                    }
+                }
+            }
+            "Artifact" => artifact_count += 1,
+            _ if n.source_ref.starts_with("code_symbol:") => code_symbol_nodes += 1,
+            _ => {}
+        }
+        if n.kind == "DocSection" {
+            if let Some(rel) = crate::frontmatter::parse_doc_rel_path_from_source_ref(&n.source_ref)
+            {
+                let e = doc_aggs.entry(rel.to_string()).or_default();
+                e.score += pr_scores.get(&n.id).copied().unwrap_or(0.0);
+                e.in_degree += in_deg.get(&n.id).copied().unwrap_or(0);
+                e.out_degree += out_deg.get(&n.id).copied().unwrap_or(0);
+            }
+        }
+    }
+
+    // Ensure doc files present only in `_hdb_plugin_doc_meta` also show up cleanly.
+    for rel in doc_meta_map.keys() {
+        doc_aggs.entry(rel.clone()).or_default();
+    }
+
+    let mut top_doc_hubs: Vec<serde_json::Value> = doc_aggs
+        .iter()
+        .map(|(rel, agg)| {
+            let (m_title, m_url, m_upd) = doc_meta_map
+                .get(rel)
+                .cloned()
+                .unwrap_or((None, None, None));
+            let mut item = serde_json::json!({
+                "rel_path": rel,
+                "title": m_title.or_else(|| agg.fallback_title.clone()).unwrap_or_else(|| rel.clone()),
+                "score": ((agg.score * 10000.0).round()) / 10000.0,
+                "chunks": agg.chunks,
+                "in_degree": agg.in_degree,
+                "out_degree": agg.out_degree,
+            });
+            if let Some(u) = m_url {
+                item["source_url"] = serde_json::json!(u);
+            }
+            if let Some(upd) = m_upd {
+                item["updated_at"] = serde_json::json!(upd);
+            }
+            item
+        })
+        .collect();
+    top_doc_hubs.sort_by(|a, b| {
+        let sa = a["score"].as_f64().unwrap_or(0.0);
+        let sb = b["score"].as_f64().unwrap_or(0.0);
+        sb.partial_cmp(&sa)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| {
+                b["in_degree"]
+                    .as_u64()
+                    .unwrap_or(0)
+                    .cmp(&a["in_degree"].as_u64().unwrap_or(0))
+            })
+            .then_with(|| {
+                a["rel_path"]
+                    .as_str()
+                    .unwrap_or("")
+                    .cmp(b["rel_path"].as_str().unwrap_or(""))
+            })
+    });
+    top_doc_hubs.truncate(12);
+
+    let mut top_artifacts: Vec<serde_json::Value> = nodes
+        .iter()
+        .filter(|n| n.kind == "Artifact")
+        .map(|n| {
+            let docs: usize = artifact_ref_sources.get(&n.id).map_or(0, HashSet::len);
+            let mut resolved = resolves_to_map.get(&n.id).cloned().unwrap_or_default();
+            resolved.sort();
+            resolved.dedup();
+            serde_json::json!({
+                "name": n.title,
+                "kind": n.text,
+                "doc_count": docs,
+                "ref_count": in_deg.get(&n.id).copied().unwrap_or(0),
+                "resolved_to": resolved,
+            })
+        })
+        .collect();
+    top_artifacts.sort_by(|a, b| {
+        b["doc_count"]
+            .as_u64()
+            .unwrap_or(0)
+            .cmp(&a["doc_count"].as_u64().unwrap_or(0))
+            .then_with(|| {
+                b["ref_count"]
+                    .as_u64()
+                    .unwrap_or(0)
+                    .cmp(&a["ref_count"].as_u64().unwrap_or(0))
+            })
+            .then_with(|| {
+                a["name"]
+                    .as_str()
+                    .unwrap_or("")
+                    .cmp(b["name"].as_str().unwrap_or(""))
+            })
+    });
+    top_artifacts.truncate(15);
+
+    let mut top_code_hubs: Vec<serde_json::Value> = Vec::new();
+    if db
+        .query("SELECT 1 FROM _hdb_plugin_symbol_cards LIMIT 1", &[])
+        .is_ok()
+    {
+        if let Ok(rows) = db.query(
+            "SELECT symbol_id, card FROM _hdb_plugin_symbol_cards ORDER BY pagerank DESC, caller_count DESC LIMIT 10",
+            &[],
+        ) {
+            for r in rows {
+                if let (Some(sid), Some(card_str)) =
+                    (v_i64(r.values.first()), v_str(r.values.get(1)))
+                {
+                    if let Ok(mut card) = serde_json::from_str::<serde_json::Value>(&card_str) {
+                        card["symbol_id"] = serde_json::json!(sid);
+                        top_code_hubs.push(card);
+                    }
+                }
+            }
+        }
+    }
+
+    // Directory topic clusters combining docs and non-Markdown code files
+    let mut dir_counts: HashMap<String, (usize, usize)> = HashMap::new(); // dir -> (docs, code_files)
+    for rel in doc_aggs.keys() {
+        let dir = std::path::Path::new(rel)
+            .parent()
+            .and_then(|p| p.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(".");
+        dir_counts.entry(dir.to_string()).or_default().0 += 1;
+    }
+    if db
+        .query("SELECT 1 FROM _hdb_code_files LIMIT 1", &[])
+        .is_ok()
+    {
+        if let Ok(rows) = db
+            .query("SELECT path, COALESCE(lang, '') FROM _hdb_code_files", &[])
+            .or_else(|_| db.query("SELECT path FROM _hdb_code_files", &[]))
+        {
+            for r in rows {
+                if let Some(p) = v_str(r.values.first()) {
+                    let lang = v_str(r.values.get(1)).unwrap_or_default();
+                    let is_md = lang.eq_ignore_ascii_case("markdown")
+                        || p.to_ascii_lowercase().ends_with(".md")
+                        || p.to_ascii_lowercase().ends_with(".markdown")
+                        || p.to_ascii_lowercase().ends_with(".mdx");
+                    if is_md {
+                        continue;
+                    }
+                    let dir = std::path::Path::new(&p)
+                        .parent()
+                        .and_then(|d| d.to_str())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(".");
+                    dir_counts.entry(dir.to_string()).or_default().1 += 1;
+                }
+            }
+        }
+    }
+    let mut directory_clusters: Vec<serde_json::Value> = dir_counts
+        .into_iter()
+        .map(|(dir, (docs, code))| {
+            serde_json::json!({
+                "dir": dir,
+                "docs": docs,
+                "code_files": code,
+                "total": docs + code,
+            })
+        })
+        .collect();
+    directory_clusters.sort_by(|a, b| {
+        b["total"]
+            .as_u64()
+            .unwrap_or(0)
+            .cmp(&a["total"].as_u64().unwrap_or(0))
+            .then_with(|| {
+                a["dir"]
+                    .as_str()
+                    .unwrap_or("")
+                    .cmp(b["dir"].as_str().unwrap_or(""))
+            })
+    });
+    directory_clusters.truncate(12);
+
+    let now_epoch = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0i64, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
+
+    let atlas = serde_json::json!({
+        "generated_at": now_epoch,
+        "counts": {
+            "doc_files": doc_aggs.len(),
+            "doc_sections": doc_sections,
+            "doc_chunks": doc_chunks,
+            "artifacts": artifact_count,
+            "doc_links": doc_link_count,
+            "artifact_refs": artifact_ref_count,
+            "resolved_artifacts": resolved_artifact_count,
+            "code_symbols": code_symbol_nodes,
+        },
+        "top_doc_hubs": top_doc_hubs,
+        "top_artifacts": top_artifacts,
+        "top_code_hubs": top_code_hubs,
+        "directory_clusters": directory_clusters,
+    });
+
+    db.execute_params(
+        "INSERT INTO _hdb_plugin_atlas (id, generated_at, atlas_json) VALUES (1, $1, $2) \
+         ON CONFLICT (id) DO UPDATE SET generated_at = EXCLUDED.generated_at, atlas_json = EXCLUDED.atlas_json",
+        &[Value::Int8(now_epoch), Value::String(atlas.to_string())],
+    )?;
+
+    Ok(atlas)
+}
+
+/// Read persisted `_hdb_plugin_atlas` JSON (or `None` on legacy pre-0.4.0 KBs).
+pub fn read_kb_atlas(db: &EmbeddedDatabase) -> anyhow::Result<Option<serde_json::Value>> {
+    if db
+        .query("SELECT 1 FROM _hdb_plugin_atlas LIMIT 1", &[])
+        .is_err()
+    {
+        return Ok(None);
+    }
+    let rows = db.query(
+        "SELECT atlas_json FROM _hdb_plugin_atlas WHERE id = 1 LIMIT 1",
+        &[],
+    )?;
+    let Some(row) = rows.first() else {
+        return Ok(None);
+    };
+    let Some(Value::String(raw)) = row.values.first() else {
+        return Ok(None);
+    };
+    Ok(serde_json::from_str(raw).ok())
+}
+
+/// Render a compact `AGENTS.md` / `CLAUDE.md` navigation block from a computed atlas.
+#[must_use]
+pub fn render_agents_md_block(atlas: &serde_json::Value, kb_label: &str) -> String {
+    let counts = &atlas["counts"];
+    let mut out = String::new();
+    out.push_str("<!-- HELIOS-CODEKB-ATLAS:START -->\n");
+    out.push_str(&format!("## Knowledge Base Atlas ({kb_label})\n\n"));
+    out.push_str(&format!(
+        "- Coverage: {} docs ({} sections, {} chunks), {} operational artifacts ({} cross-doc links, {} resolved), {} code symbols\n",
+        counts["doc_files"].as_u64().unwrap_or(0),
+        counts["doc_sections"].as_u64().unwrap_or(0),
+        counts["doc_chunks"].as_u64().unwrap_or(0),
+        counts["artifacts"].as_u64().unwrap_or(0),
+        counts["doc_links"].as_u64().unwrap_or(0),
+        counts["resolved_artifacts"].as_u64().unwrap_or(0),
+        counts["code_symbols"].as_u64().unwrap_or(0),
+    ));
+    out.push_str("- Query tools: `helios(action=\"ask\", query=...)`, `helios(action=\"atlas\")`, `helios(action=\"doc_lookup\", path=..., content_mode=\"frontmatter\"|\"excerpt\")`, `helios(action=\"doc_drift\")`\n\n");
+
+    if let Some(docs) = atlas["top_doc_hubs"].as_array() {
+        if !docs.is_empty() {
+            out.push_str("### Hub Documents\n");
+            for d in docs.iter().take(8) {
+                let path = d["rel_path"].as_str().unwrap_or("");
+                let title = d["title"].as_str().unwrap_or(path);
+                let chunks = d["chunks"].as_u64().unwrap_or(0);
+                out.push_str(&format!("- `{path}` — {title} ({chunks} chunks)\n"));
+            }
+            out.push('\n');
+        }
+    }
+
+    if let Some(arts) = atlas["top_artifacts"].as_array() {
+        if !arts.is_empty() {
+            out.push_str("### Shared Operational Artifacts\n");
+            for a in arts.iter().take(8) {
+                let name = a["name"].as_str().unwrap_or("");
+                let kind = a["kind"].as_str().unwrap_or("");
+                let docs = a["doc_count"].as_u64().unwrap_or(0);
+                let resolved = a["resolved_to"]
+                    .as_array()
+                    .and_then(|arr| arr.first())
+                    .and_then(|v| v.as_str())
+                    .map(|s| format!(" -> `{s}`"))
+                    .unwrap_or_default();
+                out.push_str(&format!("- `{name}` ({kind}, {docs} docs){resolved}\n"));
+            }
+            out.push('\n');
+        }
+    }
+
+    if let Some(dirs) = atlas["directory_clusters"].as_array() {
+        if !dirs.is_empty() {
+            out.push_str("### Domain Clusters\n");
+            for d in dirs.iter().take(6) {
+                let dir = d["dir"].as_str().unwrap_or(".");
+                let docs = d["docs"].as_u64().unwrap_or(0);
+                let code = d["code_files"].as_u64().unwrap_or(0);
+                out.push_str(&format!("- `{dir}` ({docs} docs, {code} code files)\n"));
+            }
+            out.push('\n');
+        }
+    }
+
+    out.push_str("<!-- HELIOS-CODEKB-ATLAS:END -->\n");
+    out
+}
 
 #[cfg(test)]
 mod tests {

@@ -35,10 +35,11 @@ done
 export XDG_CONFIG_HOME="${XDG_CONFIG_HOME:-/data/config}"
 export XDG_DATA_HOME="${XDG_DATA_HOME:-/data/xdg-data}"
 export XDG_CACHE_HOME="${XDG_CACHE_HOME:-/data/cache}"
+export FASTEMBED_CACHE_DIR="${FASTEMBED_CACHE_DIR:-$XDG_CACHE_HOME/models}"
 kb_dir="${HELIOS_KB_DIR:-/data/kb}"
 src_default="${HELIOS_SOURCE:-/workspace}"
 
-mkdir -p "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_CACHE_HOME" "$kb_dir" 2>/dev/null || {
+mkdir -p "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_CACHE_HOME" "$FASTEMBED_CACHE_DIR" "$kb_dir" 2>/dev/null || {
   echo "entrypoint: error: cannot write to /data (check volume ownership for uid $(id -u))." >&2
   exit 1
 }

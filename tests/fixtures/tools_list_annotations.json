@@ -18,6 +18,24 @@
     "title": "AST diff"
   },
   {
+    "description": "Read pre-computed KB hub documents, shared artifacts, code hubs, and domain clusters.",
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "name": "helios_atlas",
+    "openWorldHint": false,
+    "readOnlyHint": true,
+    "title": "Knowledge base atlas"
+  },
+  {
+    "description": "Find docs referencing scripts or code modified after the document updated_at timestamp.",
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "name": "helios_doc_drift",
+    "openWorldHint": false,
+    "readOnlyHint": true,
+    "title": "Detect documentation drift"
+  },
+  {
     "description": "Return the child text chunks of one documentation section.",
     "destructiveHint": false,
     "idempotentHint": true,
@@ -45,7 +63,7 @@
     "title": "File lookup"
   },
   {
-    "description": "Summarize structural symbol changes (added, removed, and moved) between two commits.",
+    "description": "Summarize structural symbol changes (added, removed, and moved) between commits or branches.",
     "destructiveHint": false,
     "idempotentHint": true,
     "name": "helios_git_summary",

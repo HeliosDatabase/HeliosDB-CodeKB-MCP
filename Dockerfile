@@ -45,7 +45,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 RUN groupadd -r -g 999 heliosdb \
     && useradd -r -u 999 -g heliosdb -d /data -s /usr/sbin/nologin heliosdb \
-    && mkdir -p /data/config /data/kb /data/cache /data/xdg-data /workspace \
+    && mkdir -p /data/config /data/kb /data/cache/models /data/xdg-data /workspace \
     && chown -R heliosdb:heliosdb /data /workspace
 
 COPY --from=builder --chmod=755 /build/target/release/heliosdb-codekb-mcp /usr/local/bin/heliosdb-codekb-mcp
@@ -58,6 +58,7 @@ VOLUME ["/data"]
 ENV XDG_CONFIG_HOME=/data/config \
     XDG_DATA_HOME=/data/xdg-data \
     XDG_CACHE_HOME=/data/cache \
+    FASTEMBED_CACHE_DIR=/data/cache/models \
     HELIOS_SOURCE=/workspace \
     HELIOS_KB_DIR=/data/kb
 

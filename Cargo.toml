@@ -1,6 +1,6 @@
 [package]
 name = "heliosdb-codekb-mcp"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
 rust-version = "1.88"
 description = "Local MCP server for code+docs knowledge bases, embedding HeliosDB-Nano as a library."
@@ -31,7 +31,7 @@ native-binary-docs = ["dep:pdf-extract", "dep:docx-rs", "dep:calamine"]
 # In-process ONNX embedder (`fastembed` / BGE-Small-EN-V1.5, 384-dim).
 # On by default; requires Rust >= 1.92. Opt out on older toolchains or
 # minimal hosts via `--no-default-features --features native-binary-docs,wrappers-semantic`.
-code-embed = ["heliosdb-nano/code-embed", "dep:tokenizers"]
+code-embed = ["heliosdb-nano/code-embed", "dep:fastembed"]
 
 # Routes PDF / Office / audio / image ingestion through the engine's
 # graph_rag::ingest_pdf / _office / _audio / _image, which POST to
@@ -45,25 +45,26 @@ docling = []
 wrappers-semantic = ["heliosdb-nano/vector-persist"]
 
 [dependencies]
-# Version requirement: HeliosDB-Nano 5.x (rustls-based, persistent
+# Version requirement: HeliosDB-Nano 5.3.1+ (rustls-based, persistent
 # PQ-HNSW, native multi-row VALUES + ON CONFLICT, FK validation GUCs,
-# incremental code_index only_paths/skip_* options). Run
+# incremental code_index only_paths/skip_* options, CoW branches & bash AST). Run
 # `cargo update -p heliosdb-nano` to refresh the lockfile.
-heliosdb-nano = { version = ">=5.0.0, <6", default-features = false, features = [
+heliosdb-nano = { version = ">=5.3.1, <6", default-features = false, features = [
     "encryption",
     "vector-search",
     "ring-crypto",
-    # Nano 5.0.0 `simple_fast.rs` references `crate::replication::ha_state` unconditionally.
-    "ha-tier1",
     "code-graph",
     "graph-rag",
     "mcp-endpoint",
 ] }
 
-# `fastembed >= 7.8` dropped unconditional `tokenizers/onig` when
-# `default-features = false` (as requested by `heliosdb-nano/code-embed`).
-# Activate pure-Rust `fancy-regex` whenever `code-embed` is enabled.
-tokenizers = { version = "0.23", optional = true, default-features = false, features = ["fancy-regex"] }
+# Direct handle to `fastembed` (same version/features as `heliosdb-nano/code-embed`,
+# no extra copies in `Cargo.lock`) so `crate::embedder` can configure an XDG cache dir,
+# support multilingual presets (`multilingual-e5-small`), and satisfy the `Embedder` trait.
+fastembed = { version = "7.5", optional = true, default-features = false, features = [
+    "hf-hub-rustls-tls",
+    "ort-download-binaries-rustls-tls",
+] }
 
 clap = { version = "4", features = ["derive"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "io-std", "sync", "net", "signal"] }

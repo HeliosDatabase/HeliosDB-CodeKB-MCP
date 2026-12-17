@@ -1751,7 +1751,7 @@ checksum = "2304e00983f87ffb38b55b444b5e3b60a884b5d30c0fca7d82fe33449bbe55ea"
 
 [[package]]
 name = "heliosdb-codekb-mcp"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -1759,6 +1759,7 @@ dependencies = [
  "clap",
  "directories",
  "docx-rs",
+ "fastembed",
  "globset",
  "heliosdb-nano",
  "ignore",
@@ -1767,7 +1768,6 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
- "tokenizers",
  "tokio",
  "toml",
  "tracing",
@@ -1777,9 +1777,9 @@ dependencies = [
 
 [[package]]
 name = "heliosdb-nano"
-version = "5.0.0"
+version = "5.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "16e9b90ca9674a3c5a258a81ba63fe3231e9f35c7a55c0dbe71c31e940f86fa5"
+checksum = "faaf2f8ab91fdac8b14afbd1b2520941be611be9cafc47498d6e19ed8c970dad"
 dependencies = [
  "aes-gcm",
  "argon2",
@@ -1842,6 +1842,7 @@ dependencies = [
  "tempfile",
  "terminal_size",
  "thiserror 1.0.69",
+ "tokenizers",
  "tokio",
  "tokio-rustls",
  "toml",
@@ -1850,6 +1851,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "tree-sitter",
+ "tree-sitter-bash",
  "tree-sitter-go",
  "tree-sitter-md",
  "tree-sitter-python",
@@ -4606,6 +4608,16 @@ dependencies = [
  "cc",
  "regex",
  "regex-syntax",
+ "tree-sitter-language",
+]
+
+[[package]]
+name = "tree-sitter-bash"
+version = "0.23.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "329a4d48623ac337d42b1df84e81a1c9dbb2946907c102ca72db158c1964a52e"
+dependencies = [
+ "cc",
  "tree-sitter-language",
 ]
 

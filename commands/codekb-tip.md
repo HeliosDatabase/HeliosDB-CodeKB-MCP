@@ -25,15 +25,17 @@ Tell the user:
 >
 > | If the user asks… | Reach for |
 > |---|---|
-> | General repo question | `helios(action="ask", args={"question":"..."})` |
-> | "Show me the architecture / overview" | `helios_repo_summary(detail="file_index")` |
-> | A doc question ("how does X work in the docs") | `helios_outline_first(query="X")`, then `helios_doc_drill(section_id)` if needed |
+> | General repo / doc question | `helios(action="ask", args={"question":"..."})` |
+> | KB orientation / hub docs / shared artifacts | `helios(action="atlas")` or `helios_repo_summary(detail="file_index")` |
+> | Doc lookup or YAML frontmatter check | `helios(action="doc_lookup", args={"path":"docs/x.md","content_mode":"frontmatter"\|"excerpt"})` |
+> | Stale runbook / doc drift check | `helios(action="doc_drift")` |
 > | "Where is X defined / who calls it" | `helios_symbol_card(qualified_name="X")` |
-> | "What changed between A and B" | `helios_git_summary(commit_a=…, commit_b=…)` |
+> | Semantic symbol search | `helios(action="semantic_filter", args={"query":"..."})` |
+> | "What changed between A and B" | `helios_git_summary(commit_a=…, commit_b=…)` or `git_summary(branch_a="main", branch_b=…)` |
 >
-> Fall back to the engine primitives (`helios_lsp_*`, `helios_graphrag_search`, `heliosdb_query`) only when the wrapper returns `not_found` or `cards_not_built`.
+> Fall back to the engine primitives (`helios_lsp_*`, `helios_graphrag_search`, `heliosdb_query`) only when a wrapper returns `not_found` or `cards_not_built`.
 >
-> `helios_semantic_filter` is advertised only in builds compiled with the future `wrappers-semantic` feature; otherwise use `ask`, `outline_first`, or engine GraphRAG as the fallback.
+> `helios_semantic_filter` and persistent vector search (`wrappers-semantic`) are compiled in by default; portable `manylinux_2_28` builds omit only ONNX `code-embed` and degrade smoothly to BM25 + lexical ranking.
 
 ## 3. If `cards_not_built`, suggest a re-ingest
 

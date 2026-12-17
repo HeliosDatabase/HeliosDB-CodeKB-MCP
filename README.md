@@ -19,16 +19,7 @@ It is strongest on monorepos and portfolio-scale work where the agent
 would otherwise repeatedly rediscover the same architecture, docs, and
 file map.
 
-**Current release (`0.3.0` / HeliosDB-Nano 5.0):** Upgrades the embedded
-engine from `heliosdb-nano 3.36.1` to `heliosdb-nano 5.0.0`, enabling
-persistent PQ-HNSW semantic search (`wrappers-semantic` /
-`helios_semantic_filter`), `--only-paths` / `--git-changed` incremental
-ingest, lock-free `open_read_only` inspection for `status`, a `POST /mcp`
-gateway route, and tokenized GraphRAG fallbacks
-([upgrade benchmark report](./NANO_V5_UPGRADE_BENCHMARK_REPORT.md),
-[changelog](./CHANGELOG.md)). Builds on the `0.2.x` crates.io line (`0.2.5`+)
-with HTTP-first setup, `doctor`, compact `helios(action, args)` routing, exact
-`file_lookup` / `doc_lookup`, and repo-inventory fallback for fast portfolio KBs.
+**Current release (`0.4.0` / HeliosDB-Nano 5.3.1):** Builds on the `0.3.0` / `HeliosDB-Nano 5.x` engine foundation with **prose & mixed-corpus parity** (`helios_ask` v2 hybrid BM25 + dense vector `DocChunk` RRF fusion with `max_chunks_per_doc` diversity and a hard 24 KiB card byte budget), **inherited YAML frontmatter** (`doc_meta` on every chunk + bounded `content_mode` / `line_range` lookups), **breadcrumb chunking + operational `Artifact` / `DOC_LINKS_TO` fan-out**, **unified PageRank KB `atlas` + `emit-agents-md`**, **stale-doc `doc_drift` detection**, **multilingual ONNX presets** (`--embed-model multilingual-e5-small`), **native `.sh`/`.bash`/`.zsh` AST indexing**, and **zero-copy Git worktree CoW branch views** (`--branch auto --git-changed`, branch-scoped MCP queries, and cross-branch `ast_diff` / `git_summary`) ([upgrade benchmark report](./NANO_V5_UPGRADE_BENCHMARK_REPORT.md), [changelog](./CHANGELOG.md)).
 
 **Benchmark context:** v0.2.1 headline (qwen3-coder:30b on
 `/home/gpc/HDB/Full`): **−37.2 % model tokens vs no-MCP across 15 dev
@@ -95,8 +86,8 @@ cargo install heliosdb-codekb-mcp
 
 This is the recommended path for every platform (Linux x86_64,
 Linux aarch64, macOS Intel, macOS Apple Silicon). Current release:
-**[`0.3.0`](https://crates.io/crates/heliosdb-codekb-mcp)** (targeting
-`heliosdb-nano 5.0`, published on crates.io, GitHub Releases, and
+**[`0.4.0`](https://crates.io/crates/heliosdb-codekb-mcp)** (targeting
+`heliosdb-nano 5.3.1`, published on crates.io, GitHub Releases, and
 `ghcr.io/heliosdatabase/heliosdb-codekb-mcp`). Default features
 (`native-binary-docs`, `code-embed`, `wrappers-semantic`) require
 **Rust >= 1.92**; on older toolchains or minimal hosts, pass
@@ -107,18 +98,19 @@ subsequent updates are cached.
 <details>
 <summary>Alternative: pre-built binary</summary>
 
-Stripped binaries and `.sha256` checksums are attached to the `v0.3.0`
-GitHub Release for `linux-x86_64`, `linux-aarch64`, `macos-aarch64`, and
-`macos-x86_64` (`macos-x86_64` omits in-process ONNX `code-embed` because
-upstream `ort-sys` dropped Intel macOS prebuilts):
+Stripped binaries and `.sha256` checksums are attached to the `v0.4.0`
+GitHub Release for `linux-x86_64` (plus portable `linux-x86_64-manylinux_2_28`
+for RHEL 8+ / Oracle Linux 8+), `linux-aarch64`, `macos-aarch64`, and
+`macos-x86_64` (`linux-x86_64-manylinux_2_28` and `macos-x86_64` omit in-process
+ONNX `code-embed` and use BM25 + lexical ranking):
 
 ```bash
 curl -L \
-  https://github.com/HeliosDatabase/HeliosDB-CodeKB-MCP/releases/download/v0.3.0/heliosdb-codekb-mcp-linux-x86_64 \
+  https://github.com/HeliosDatabase/HeliosDB-CodeKB-MCP/releases/download/v0.4.0/heliosdb-codekb-mcp-linux-x86_64 \
   -o ~/.local/bin/heliosdb-codekb-mcp
 chmod +x ~/.local/bin/heliosdb-codekb-mcp
 # Optional but recommended: verify against the release .sha256 asset
-curl -sL https://github.com/HeliosDatabase/HeliosDB-CodeKB-MCP/releases/download/v0.3.0/heliosdb-codekb-mcp-linux-x86_64.sha256
+curl -sL https://github.com/HeliosDatabase/HeliosDB-CodeKB-MCP/releases/download/v0.4.0/heliosdb-codekb-mcp-linux-x86_64.sha256
 ```
 
 </details>
@@ -136,13 +128,13 @@ docker run -d --name helios-codekb \
   -v /abs/path/to/your/project:/workspace:ro \
   -v helios-codekb:/data \
   -e HELIOS_AUTO_INGEST=1 \
-  ghcr.io/heliosdatabase/heliosdb-codekb-mcp:0.3.0
+  ghcr.io/heliosdatabase/heliosdb-codekb-mcp:0.4.0
 
 # Or run stdio MCP directly against a pre-indexed /data volume:
 docker run --rm -i \
   -v /abs/path/to/your/project:/workspace:ro \
   -v helios-codekb:/data \
-  ghcr.io/heliosdatabase/heliosdb-codekb-mcp:0.3.0 serve
+  ghcr.io/heliosdatabase/heliosdb-codekb-mcp:0.4.0 serve
 ```
 
 </details>
@@ -320,7 +312,7 @@ binary, no Python, no Docker.  Covers ~80% of real-world content:
 
 | Format                                | Backend                  |
 |---------------------------------------|--------------------------|
-| `.rs` / `.py` / `.ts` / `.tsx` / `.js` / `.go` / `.sql` | tree-sitter via the engine's `code-graph` |
+| `.rs` / `.py` / `.ts` / `.tsx` / `.js` / `.go` / `.sql` / `.sh` / `.bash` / `.zsh` | tree-sitter via the engine's `code-graph` |
 | `.md` / `.txt`                         | tree-sitter Markdown / generic text |
 | `.pdf` (born-digital)                  | [`pdf-extract`](https://crates.io/crates/pdf-extract) |
 | `.docx`                                | [`docx-rs`](https://crates.io/crates/docx-rs) |
@@ -355,13 +347,18 @@ heliosdb-codekb-mcp ingest --source /abs/path/to/your/project --git-changed
 heliosdb-codekb-mcp ingest --source /abs/path/to/your/project \
     --only-paths src/wrappers.rs,src/ingest.rs
 
-# Inspect / diagnose
+# Zero-copy Git worktree CoW branch overlay (0.4.0+)
+heliosdb-codekb-mcp ingest --source /abs/path/to/git/worktree --branch auto --git-changed
+
+# Inspect / diagnose / drift / AGENTS.md
 heliosdb-codekb-mcp status                              # global summary
-heliosdb-codekb-mcp status --source /abs/path           # live per-KB row counts (read-only)
+heliosdb-codekb-mcp status --source /abs/path [--branch auto]
 heliosdb-codekb-mcp status --source /abs/path \
     --mcp-url http://127.0.0.1:8765                     # live cache stats (HTTP mode)
-heliosdb-codekb-mcp doctor --source /abs/path \
-    --mcp-url http://127.0.0.1:8765                     # config, lock holders, HTTP probe
+heliosdb-codekb-mcp doctor --source /abs/path --hygiene \
+    --mcp-url http://127.0.0.1:8765                     # config, lock holders, corpus hygiene, HTTP probe
+heliosdb-codekb-mcp emit-agents-md --source /abs/path --out AGENTS.md
+heliosdb-codekb-mcp drift --source /abs/path --fail-on-drift
 heliosdb-codekb-mcp config show                         # raw TOML config
 
 # Re-ingest with LLM distillation (one-sentence symbol summaries via
@@ -425,16 +422,18 @@ heliosdb-codekb-mcp <SUBCOMMAND>
            [--ingest] [--include-binary-docs BOOL]
            [--force] [--durable-writes]
            [--with-embeddings] [--background-quality]
-           [--vector-compression auto|pq|none]
+           [--embed-model PRESET] [--vector-compression auto|pq|none]
+           [--include-data-files] [--max-data-file-bytes N]
            [--with-llm-distill] [--llm-distill-* ...]
            [--skip-linker] [--skip-cross-file-resolve]
            [--skip-code-refs] [--skip-code-graph]
 
-  ingest   --source PATH [--include-binary-docs BOOL]
-           [--force] [--durable-writes]
+  ingest   --source PATH [--kb PATH] [--branch NAME|auto] [--from-branch NAME] [--reset-branch]
+           [--include-binary-docs BOOL] [--force] [--durable-writes]
            [--with-embeddings] [--background-quality]
-           [--vector-compression auto|pq|none]
-           [--only-paths PATH,...] [--git-changed]
+           [--embed-model PRESET] [--vector-compression auto|pq|none]
+           [--include-data-files] [--max-data-file-bytes N]
+           [--only-paths PATH,...] [--git-changed] [--git-base REF]
            [--with-llm-distill] [--llm-distill-* ...]
            [--skip-linker] [--skip-cross-file-resolve]
            [--skip-code-refs] [--skip-code-graph]
@@ -444,9 +443,13 @@ heliosdb-codekb-mcp <SUBCOMMAND>
            [--strip-tool-descriptions MODE]
            [--mega-tool | --no-mega-tool] [--wrapper-cache-size N]
 
-  status   [--source PATH] [--mcp-url <URL>]
+  status   [--source PATH] [--branch NAME|auto] [--mcp-url <URL>]
 
-  doctor   [--source PATH] [--mcp-url <URL>]
+  doctor   [--source PATH] [--branch NAME|auto] [--hygiene] [--mcp-url <URL>]
+
+  emit-agents-md [--source PATH] [--kb PATH] [--branch NAME|auto] [--out FILE]
+
+  drift    [--source PATH] [--kb PATH] [--branch NAME|auto] [--limit N] [--path-prefix P] [--json] [--fail-on-drift]
 
   config   show | set-default-mode <MODE> | path |
            set-serve [--profile PROFILE] [--strip-tool-descriptions MODE]

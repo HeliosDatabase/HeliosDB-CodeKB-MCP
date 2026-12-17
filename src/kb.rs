@@ -12,9 +12,11 @@
 //!   each via `init`.
 
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use anyhow::{anyhow, bail, Context, Result};
 use directories::ProjectDirs;
+use heliosdb_nano::{EmbeddedDatabase, Value};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -86,6 +88,178 @@ fn slugify(p: &Path) -> String {
         .replace(' ', "_")
 }
 
+/// Sanitize a branch name (e.g. Git `feature/wt-alpha` or `release/v0.4`) into
+/// a valid HeliosDB-Nano branch identifier (`[A-Za-z0-9_][A-Za-z0-9_-]{0,62}`).
+#[allow(dead_code)]
+pub fn sanitize_branch_name(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok("main".to_string());
+    }
+    let normalized = trimmed.replace(['/', '.'], "_");
+    let mut chars = normalized.chars();
+    let ok_first = chars
+        .next()
+        .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+    if !ok_first
+        || normalized.len() > 63
+        || !chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+    {
+        bail!(
+            "invalid branch name `{raw}` (must start with ASCII alphanumeric/`_`, max 63 chars of ASCII alphanumeric/`_`/`-`)"
+        );
+    }
+    Ok(normalized)
+}
+
+/// Detect the active Git branch (or `wt_<short_sha>` on detached HEAD) for `source_root`.
+#[allow(dead_code)]
+pub fn detect_git_branch(source_root: &Path) -> Result<String> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(source_root)
+        .args(["rev-parse", "--abbrev-ref", "HEAD"])
+        .output()
+        .with_context(|| format!("invoke git rev-parse in {}", source_root.display()))?;
+    if !out.status.success() {
+        bail!(
+            "`--branch auto` requires a Git repository or worktree at `{}`: {}",
+            source_root.display(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    let head = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if head.is_empty() || head == "HEAD" {
+        let sha_out = Command::new("git")
+            .arg("-C")
+            .arg(source_root)
+            .args(["rev-parse", "--short", "HEAD"])
+            .output()
+            .with_context(|| {
+                format!(
+                    "invoke git rev-parse --short HEAD in {}",
+                    source_root.display()
+                )
+            })?;
+        if !sha_out.status.success() {
+            bail!(
+                "could not resolve detached HEAD commit in `{}`",
+                source_root.display()
+            );
+        }
+        let sha = String::from_utf8_lossy(&sha_out.stdout).trim().to_string();
+        return sanitize_branch_name(&format!("wt_{sha}"));
+    }
+    sanitize_branch_name(&head)
+}
+
+/// Resolve an optional CLI/MCP branch selector (`None` / `""` -> `"main"`,
+/// `"auto"` -> active Git branch at `source_root`, otherwise sanitized name).
+#[allow(dead_code)]
+pub fn resolve_branch_arg(raw: Option<&str>, source_root: Option<&Path>) -> Result<String> {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok("main".to_string());
+    };
+    if s.eq_ignore_ascii_case("auto") {
+        let root = source_root.ok_or_else(|| {
+            anyhow!("`--branch auto` requires a `--source` repository/worktree path")
+        })?;
+        return detect_git_branch(root);
+    }
+    sanitize_branch_name(s)
+}
+
+/// For a Git worktree (or subdirectory/checkout sharing `.git`), return the
+/// canonical root of the primary repository containing the common `.git` dir.
+#[allow(dead_code)]
+pub fn resolve_git_common_repo_root(source_root: &Path) -> Option<PathBuf> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(source_root)
+        .args(["rev-parse", "--git-common-dir"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let raw = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if raw.is_empty() {
+        return None;
+    }
+    let common_path = {
+        let p = PathBuf::from(&raw);
+        if p.is_absolute() {
+            p
+        } else {
+            source_root.join(p)
+        }
+    };
+    let canonical_common = std::fs::canonicalize(&common_path).unwrap_or(common_path);
+    if canonical_common.file_name().is_some_and(|n| n == ".git") {
+        return canonical_common
+            .parent()
+            .map(|p| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()));
+    }
+    None
+}
+
+/// Execute `f` scoped to `branch` (default `"main"`). Zero-overhead fast path
+/// when the active thread is already bound to `branch`.
+#[allow(dead_code)]
+pub fn with_branch_scope<R>(
+    db: &EmbeddedDatabase,
+    branch: Option<&str>,
+    f: impl FnOnce() -> Result<R>,
+) -> Result<R> {
+    let target = sanitize_branch_name(branch.unwrap_or("main"))?;
+    if target == db.current_branch() {
+        return f();
+    }
+    let mut slot: Option<Result<R>> = None;
+    db.with_request_branch_scope(&target, || {
+        slot = Some(f());
+        Ok(())
+    })
+    .map_err(|e| anyhow!("branch scope `{target}` failed: {e}"))?;
+    slot.unwrap_or_else(|| bail!("branch scope `{target}` did not invoke closure"))
+}
+
+/// String-error variant of [`with_branch_scope`] for MCP wrapper handlers.
+#[allow(dead_code)]
+pub fn with_branch_scope_str<R>(
+    db: &EmbeddedDatabase,
+    branch: Option<&str>,
+    f: impl FnOnce() -> std::result::Result<R, String>,
+) -> std::result::Result<R, String> {
+    let target = sanitize_branch_name(branch.unwrap_or("main")).map_err(|e| e.to_string())?;
+    if target == db.current_branch() {
+        return f();
+    }
+    let mut slot: Option<std::result::Result<R, String>> = None;
+    db.with_request_branch_scope(&target, || {
+        slot = Some(f());
+        Ok(())
+    })
+    .map_err(|e| format!("branch scope `{target}` failed: {e}"))?;
+    slot.unwrap_or_else(|| Err(format!("branch scope `{target}` did not invoke closure")))
+}
+
+/// Return known CoW branch names on `db` (`main` always included).
+#[allow(dead_code)]
+pub fn list_branch_names(db: &EmbeddedDatabase) -> Vec<String> {
+    let mut names = vec!["main".to_string()];
+    if let Ok(rows) = db.list_branches() {
+        for r in rows {
+            if let Some(Value::String(name)) = r.values.first() {
+                if !name.is_empty() && !names.iter().any(|n| n == name) {
+                    names.push(name.clone());
+                }
+            }
+        }
+    }
+    names
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -128,5 +302,20 @@ mod tests {
     #[test]
     fn slugify_strips_leading_slash() {
         assert_eq!(slugify(Path::new("/home/me/proj")), "home-me-proj");
+    }
+
+    #[test]
+    fn branch_sanitization_normalizes_git_names() {
+        assert_eq!(sanitize_branch_name("").unwrap(), "main");
+        assert_eq!(
+            sanitize_branch_name("feature/wt-alpha").unwrap(),
+            "feature_wt-alpha"
+        );
+        assert_eq!(
+            sanitize_branch_name("release/v0.4.0").unwrap(),
+            "release_v0_4_0"
+        );
+        assert!(sanitize_branch_name("-bad-start").is_err());
+        assert!(sanitize_branch_name(&"a".repeat(64)).is_err());
     }
 }

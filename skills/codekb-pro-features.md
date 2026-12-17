@@ -12,10 +12,10 @@ The engine indexes content under a logical time/branch axis. Tools that accept t
 Available via:
 
 - `heliosdb_query` with `WITH CONTEXT (… AS OF NOW … )` — explicit SQL.
-- `heliosdb_time_travel` — direct MCP tool. Parameters include `as_of_timestamp` and `as_of_branch`.
-- `heliosdb_branch_list` / `heliosdb_branch_create` / `heliosdb_branch_merge` — first-class branches over the KB itself, not just the source.
+- `heliosdb_time_travel` — direct MCP tool. Parameters include `as_of_timestamp` and `branch`.
+- `heliosdb_branch_list` / `heliosdb_branch_diff` (`branch_list` / `branch_diff` in mega-tool mode), plus optional `branch` parameter on plugin wrappers, `helios_lsp_*`, and `helios_graphrag_search`.
 
-**Typical pro-user pattern:** before a refactor, `heliosdb_branch_create name=pre-refactor`. After: `helios_ast_diff` between current and `pre-refactor` to surface every changed symbol. Far smaller token footprint than `git diff` on a multi-thousand-line refactor because it returns *typed AST deltas*, not raw lines.
+**Typical worktree / branch pattern:** Run `heliosdb-codekb-mcp ingest --source <worktree_path> --branch auto --git-changed` to index branch deltas into a zero-copy HeliosDB-Nano CoW branch over your existing `.helios-kb`, then query `branch="feature_wt"` or compare `helios(action="git_summary", args={"branch_a": "main", "branch_b": "feature_wt"})` / `helios_ast_diff(path=..., at_a={"branch": "main"}, at_b={"branch": "feature_wt"})`. Far smaller token footprint than `git diff` because it returns *typed AST deltas*, not raw lines.
 
 ## AST diff (cross-branch or cross-commit)
 
@@ -53,14 +53,15 @@ The plugin ships compact **wrapper tools** that compose engine library calls int
 | Question shape | Prefer this wrapper | Instead of |
 |---|---|---|
 | General repository question | `helios(action="ask", args={"question":"..."})` or `helios_ask(question="...")` | model-selected Read/Grep loops |
-| "Describe the architecture" / "what's the layout of this codebase" | `helios_repo_summary(detail="file_index")` | walking `Read` over many files |
-| Exact file/path question ("show README.md", "where is Cargo.toml") | `helios(action="file_lookup", args={"path":"README.md"})` or `helios_file_lookup(path="...")` | broad GraphRAG search or full-file Read |
-| Exact doc question / doc filename | `helios(action="doc_lookup", args={"path":"docs/foo.md"})` or `helios_doc_lookup(query="...")` | `helios_graphrag_search` returning large subgraphs |
-| Doc question ("where do the docs cover X") | `helios_outline_first(query="X")` → if needed, `helios_doc_drill(section_id)` | `helios_graphrag_search` returning whole DocChunks |
+| "Describe the architecture" / KB orientation | `helios(action="atlas")` or `helios_repo_summary(detail="file_index")` | walking `Read` over many files |
+| Exact file/path question ("show README.md", "where is Cargo.toml") | `helios(action="file_lookup", args={"path":"README.md","content_mode":"excerpt"})` | broad GraphRAG search or full-file Read |
+| Exact doc / frontmatter / section query | `helios(action="doc_lookup", args={"path":"docs/foo.md","content_mode":"frontmatter"})` | full-file `Read` just to inspect metadata |
+| Doc question ("where do the docs cover X") | `helios(action="ask", args={"question":"X"})` or `helios_outline_first(query="X")` → `helios_doc_drill(section_id)` | unchunked large text dumps |
 | "Where is `X` defined / who calls it" | `helios_symbol_card(qualified_name="X")` | `Read` + `Grep` loop or `helios_lsp_definition` + `helios_lsp_references` separately |
-| Diff / refactor audit ("what changed between A and B") | `helios_git_summary(commit_a, commit_b)` | `Bash(git diff)` |
+| Stale runbook / doc drift check | `helios(action="doc_drift")` or `heliosdb-codekb-mcp drift --source <path>` | manual timestamp cross-checks |
+| Diff / refactor audit ("what changed between A and B") | `helios_git_summary(commit_a, commit_b)` or `helios(action="git_summary", args={"branch_a":"main","branch_b":"feat"})` | `Bash(git diff)` |
 
-`helios_semantic_filter` is intentionally hidden unless the binary is built with `--features wrappers-semantic`; the engine filtered-KNN dependency is not in the default release yet.
+`helios_semantic_filter` and persistent vector search (`wrappers-semantic` + `code-embed`) are enabled in default builds (`bge-small-en-v1.5`, with `--embed-model multilingual-e5-small` for non-English KBs). Use `heliosdb-codekb-mcp doctor --source <path> --hygiene` to audit model language fit and corpus hygiene, or `emit-agents-md` to materialize an `AGENTS.md` routing block.
 
 Each wrapper is gated by the active `--profile`. The default compact mode advertises one `helios(action,args)` gateway; explicit `standard` profile advertises wrappers plus a curated read-only engine subset; `minimal` drops the engine LSP/branch tools entirely; `full` is pass-through.
 
