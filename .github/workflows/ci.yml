@@ -75,3 +75,69 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --tests --no-default-features --features "native-binary-docs,wrappers-semantic"
+
+  mcp-metadata-glama:
+    name: Glama / MCP Registry / npm metadata
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Validate glama.json, server.json, smithery.yaml, npm/, Dockerfile, README
+        run: |
+          set -euo pipefail
+          python3 -m pip install --quiet jsonschema pyyaml
+          python3 -c 'import textwrap; exec(textwrap.dedent("""
+          import json, tomllib, urllib.request
+          from pathlib import Path
+          import jsonschema, yaml
+
+          cargo_ver = tomllib.load(open("Cargo.toml", "rb"))["package"]["version"]
+
+          glama = json.loads(Path("glama.json").read_text())
+          glama_schema = json.loads(urllib.request.urlopen("https://glama.ai/mcp/schemas/server.json").read())
+          jsonschema.validate(instance=glama, schema=glama_schema)
+          assert glama["maintainers"], "glama.json maintainers must be non-empty"
+
+          srv = json.loads(Path("server.json").read_text())
+          srv_schema = json.loads(urllib.request.urlopen("https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json").read())
+          jsonschema.validate(instance=srv, schema=srv_schema)
+          assert srv["name"] == "io.github.HeliosDatabase/heliosdb-codekb-mcp"
+          srv_ver = srv["version"]
+          assert srv_ver == cargo_ver, f"server.json {srv_ver} != Cargo.toml {cargo_ver}"
+
+          smithery = yaml.safe_load(Path("smithery.yaml").read_text())
+          assert "startCommand" in smithery and smithery["startCommand"]["type"] == "stdio"
+
+          npm_pkg = json.loads(Path("npm/package.json").read_text())
+          assert npm_pkg["mcpName"] == srv["name"]
+          assert npm_pkg["version"] == cargo_ver
+          assert "postinstall" not in npm_pkg.get("scripts", {}), "postinstall scripts prohibited"
+          for p in Path("npm/platforms").glob("*/package.json"):
+              sub = json.loads(p.read_text())
+              assert sub["version"] == cargo_ver
+              assert "postinstall" not in sub.get("scripts", {}), f"postinstall prohibited in {p}"
+
+          assert Path("Dockerfile").is_file()
+          assert Path("docker/docker-entrypoint.sh").is_file()
+
+          readme = Path("README.md").read_text()
+          for tool in [
+              "search_code_hybrid",
+              "search_graph_context",
+              "lookup_file_or_doc",
+              "get_symbol_definition",
+              "find_symbol_references",
+              "get_call_hierarchy",
+              "diff_ast",
+              "index_repository",
+              "refresh_git_changes",
+              "get_kb_status",
+          ]:
+              assert tool in readme, f"README.md missing discrete tool {tool}"
+          assert "--legacy-compact-tool" in readme, "README.md missing --legacy-compact-tool"
+          print("All Glama, MCP Registry, Smithery, npm, and README metadata checks passed")
+          """))'
+          node --check npm/bin/heliosdb-codekb-mcp.js
+          (cd npm && npm pack --dry-run)

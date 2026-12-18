@@ -52,7 +52,7 @@ also reduces tokens; both directions point the same way.
 | **PageRank-ranked file index** | `helios_repo_summary` orders files by the symbol-graph PageRank, so the agent investigates the load-bearing implementation files before tests or examples. Without this, "describe the architecture" agents reliably waste 5–10 turns walking peripheral code. |
 | **Typed AST diff for "what changed"** | `helios_ast_diff` / `helios_git_summary` return structured `{added,removed,moved,signature_changed}` rows, not raw line diffs. The model parses 200 bytes of structured rows instead of pages of `+/-` lines, with the same information density. |
 | **Bounded-by-design responses** | Wrappers cap result counts (`max_callers=5`, `max_chunks=10`, `fields=[…]` projection). The model never gets a half-truncated response with `…[truncated]` and has to guess what came next — every response is complete relative to its declared bounds. |
-| **Compact one-tool surface** | `helios(action, args)` default replaces the 12-tool catalogue. The model sees ~720 bytes of tool descriptions per turn instead of ~6 KB. Less "what tool should I call?" deliberation, more answer reasoning. |
+| **Discrete orthogonal tool surface (default)** | Default `tools/list` exposes 10 orthogonal `verb_noun` tools (`search_code_hybrid`, `search_graph_context`, `lookup_file_or_doc`, `get_symbol_definition`, `find_symbol_references`, `get_call_hierarchy`, `diff_ast`, `index_repository`, `refresh_git_changes`, `get_kb_status`) with strict JSON Schema 2020-12 input/output schemas and MCP annotations. Pass `--legacy-compact-tool` (`--mega-tool`) for the legacy `helios(action, args)` single-tool dispatcher. |
 
 ## When the plugin earns its keep
 
@@ -67,7 +67,7 @@ also reduces tokens; both directions point the same way.
 
 ## Honest caveats
 
-- **Direct symbol lookups can still be cheaper through raw Read+Grep when the agent already knows the exact file and only needs a tiny span.** The v0.2.4 `file_lookup` / `doc_lookup` wrappers remove the worst exact-path regression, but symbol-card coverage still matters for "public types in crate X" style questions.
+- **Single-file targeted lookups are competitive (and sometimes cheaper) via raw `Read+Grep` when the agent already knows the exact file and only needs a short span.** CodeKB MCP pays off on cross-file discovery, dependency traversal (`search_graph_context`, `get_call_hierarchy`), cross-modal code-to-doc links, and AST diffs (`diff_ast`).
 - **Symbol-card population is content-hash-gated.** If `helios_symbol_card` returns `{"status": "not_found"}`, re-run `ingest` to backfill the cards. The Full benchmark report has a "Recommended Next Work" section calling out the cases where card coverage matters most.
 - **Cold-start cost is much lower in `0.3.0`, though persistent HTTP still wins.** Launching a `serve` subprocess per turn adds startup latency, whereas a warm HTTP daemon cuts steady-state wrapper queries to `~0.4 ms` p50 with `wrapper_cache` (`455 ms` server startup on the 1,151-file `Lite` corpus vs `2.02–4.37 s` in `0.2.7`).
 - **Nano 5.0.0 significantly improves full-portfolio ingest, with incremental escape hatches for day-2 updates.** Moving from Nano `3.36.1` to `5.0.0` cuts `Lite` cold ingest by **2.84×** (`123.3 s` → `43.3 s`) and idle `VmRSS` by **48%–55%**, while `--only-paths`, `--git-changed`, `--skip-linker`, `--skip-cross-file-resolve`, and `--skip-code-refs` avoid full re-indexes during routine edits. See [`NANO_V5_UPGRADE_BENCHMARK_REPORT.md`](./NANO_V5_UPGRADE_BENCHMARK_REPORT.md) for measurements and the remaining `5.0.1` upstream items.
@@ -77,32 +77,45 @@ Use the plugin when the cross-modal / time-travel / catastrophe-prevention / ans
 
 ## Install
 
-### Step 1 — install the `heliosdb-codekb-mcp` binary
+### Step 1 — install or run `heliosdb-codekb-mcp`
+
+**Quickest via npm (`npx`, zero `postinstall` scripts — works with `--ignore-scripts`):**
+
+```bash
+npx -y @heliosdb/codekb-mcp --version
+```
+
+**Or install from crates.io via Cargo:**
 
 ```bash
 cargo install heliosdb-codekb-mcp
 # binary lands at ~/.cargo/bin/heliosdb-codekb-mcp
 ```
 
-This is the recommended path for every platform (Linux x86_64,
-Linux aarch64, macOS Intel, macOS Apple Silicon). Current release:
+Current release:
 **[`0.4.0`](https://crates.io/crates/heliosdb-codekb-mcp)** (targeting
-`heliosdb-nano 5.3.1`, published on crates.io, GitHub Releases, and
-`ghcr.io/heliosdatabase/heliosdb-codekb-mcp`). Default features
-(`native-binary-docs`, `code-embed`, `wrappers-semantic`) require
-**Rust >= 1.92**; on older toolchains or minimal hosts, pass
-`--no-default-features --features native-binary-docs,wrappers-semantic`.
-First build pulls the engine (`heliosdb-nano`) and takes several minutes;
-subsequent updates are cached.
+`heliosdb-nano 5.3.1`, published on crates.io, npm `@heliosdb/codekb-mcp`,
+Official MCP Registry `io.github.HeliosDatabase/heliosdb-codekb-mcp`,
+GitHub Releases, and `ghcr.io/heliosdatabase/heliosdb-codekb-mcp`).
+Default features (`native-binary-docs`, `code-embed`, `wrappers-semantic`)
+require **Rust >= 1.92**; on older toolchains, RHEL 8 / glibc `<= 2.28`,
+or **macOS Intel (`x86_64-apple-darwin`)** — where upstream `ort-sys`
+omits prebuilt ONNX binaries — build with
+`--no-default-features --features native-binary-docs,wrappers-semantic`
+(Apple Silicon `aarch64-apple-darwin` includes full ONNX `code-embed`).
+First build pulls `heliosdb-nano` and takes several minutes; subsequent
+updates are cached.
 
 <details>
 <summary>Alternative: pre-built binary</summary>
 
 Stripped binaries and `.sha256` checksums are attached to the `v0.4.0`
-GitHub Release for `linux-x86_64` (plus portable `linux-x86_64-manylinux_2_28`
-for RHEL 8+ / Oracle Linux 8+), `linux-aarch64`, `macos-aarch64`, and
-`macos-x86_64` (`linux-x86_64-manylinux_2_28` and `macos-x86_64` omit in-process
-ONNX `code-embed` and use BM25 + lexical ranking):
+GitHub Release for `linux-x86_64`, `linux-x86_64-manylinux_2_28`
+(verified `max GLIBC <= 2.28` for RHEL 8+ / AlmaLinux 8+ / Oracle Linux 8+),
+`linux-aarch64`, `macos-aarch64` (Apple Silicon with ONNX `code-embed`),
+and `macos-x86_64` (Intel Mac; `linux-x86_64-manylinux_2_28` and
+`macos-x86_64` omit `code-embed` due to glibc/upstream `ort-sys` limits
+and use BM25 + lexical ranking):
 
 ```bash
 curl -L \
@@ -201,9 +214,29 @@ intentionally and only on a trusted network.
 }
 ```
 
-`--mega-tool` is the default since v0.2.0, so the daemon advertises the
-compact one-tool surface automatically unless you explicitly configure
-profile mode.
+By default (`mega_tool = false`), the server advertises the **10 discrete
+orthogonal tools** (`search_code_hybrid`, `search_graph_context`,
+`lookup_file_or_doc`, `get_symbol_definition`, `find_symbol_references`,
+`get_call_hierarchy`, `diff_ast`, `index_repository`,
+`refresh_git_changes`, `get_kb_status`) with strict JSON Schema 2020-12
+`inputSchema`/`outputSchema` and MCP annotations. Pass
+`--legacy-compact-tool` (or `--mega-tool`) if a legacy caller expects the
+single `helios(action, args)` dispatcher.
+
+#### Default 10-tool MCP surface
+
+| Tool | Purpose | Read-only |
+|---|---|---|
+| `search_code_hybrid` | BM25 + PQ-HNSW semantic code/symbol search | Yes |
+| `search_graph_context` | Multi-hop GraphRAG / dependency context retrieval | Yes |
+| `lookup_file_or_doc` | Exact file/line slice, doc outline, or Markdown/PDF section | Yes |
+| `get_symbol_definition` | AST/LSP jump-to-definition by symbol name/path | Yes |
+| `find_symbol_references` | AST/LSP workspace symbol references | Yes |
+| `get_call_hierarchy` | Incoming/outgoing callers & callees graph | Yes |
+| `diff_ast` | Structural AST diff between commits/branches/files | Yes |
+| `index_repository` | Index or re-index workspace directory (path-boundary checked) | No |
+| `refresh_git_changes` | Incremental git-diff delta re-index (path-boundary checked) | No |
+| `get_kb_status` | KB health, indexed file/symbol counts, Nano `5.3.1` & cache stats | Yes |
 
 **As a Claude Code plugin** (gets you the `/codekb-setup`,
 `/codekb-ingest`, `/codekb-status` slash commands + the
@@ -253,17 +286,22 @@ heliosdb-codekb-mcp serve --source /abs/path \
 
 Then point the client at:
 
-| Route          | Method | Purpose                             |
-|----------------|--------|-------------------------------------|
-| `POST /`       | JSON-RPC 2.0 | Standard MCP request channel  |
-| `POST /mcp`    | JSON-RPC 2.0 | Alternate MCP HTTP endpoint   |
-| `GET /ws`      | WebSocket upgrade | Bidirectional stream      |
-| `GET /sse`     | Server-sent events | Progress notifications  |
-| `GET /info`    | One-shot discovery + cache stats         |
+| Route               | Method              | Purpose                                      |
+|---------------------|---------------------|----------------------------------------------|
+| `POST /`            | JSON-RPC 2.0        | Standard MCP `2026-07-28` request channel    |
+| `POST /mcp`         | JSON-RPC 2.0        | MCP Streamable HTTP POST endpoint            |
+| `GET /mcp`, `DELETE /mcp` | `405` (`Allow: POST`) | Stateless HTTP 405 enforcement           |
+| `GET /ws`           | WebSocket upgrade   | Bidirectional JSON-RPC stream                |
+| `GET /sse`          | Server-sent events  | Progress notifications                       |
+| `GET /info`         | JSON                | One-shot discovery + cache stats             |
+| `GET /health`       | JSON                | Liveness probe (`status`, `nano_version`)    |
 
-The HTTP gateway honours `--mega-tool`, `--no-mega-tool`, `--profile`,
-`--strip-tool-descriptions`, `--wrapper-cache-size`, and
-`--max-tool-result-bytes` the same way the stdio path does.
+The HTTP gateway supports MCP `2026-07-28` (`server/discover`, `params._meta`,
+`resultType: "complete"`, deterministic `ttlMs`/`cacheScope`, and
+`MCP-Protocol-Version`/`Mcp-Method`/`Mcp-Name` consistency checks returning
+JSON-RPC `-32020`) and honours `--legacy-compact-tool` (`--mega-tool`),
+`--no-mega-tool`, `--profile`, `--strip-tool-descriptions`,
+`--wrapper-cache-size`, and `--max-tool-result-bytes` identically to stdio.
 
 ### Step 4 — verify
 
@@ -439,9 +477,10 @@ heliosdb-codekb-mcp <SUBCOMMAND>
            [--skip-code-refs] [--skip-code-graph]
 
   serve    --source PATH [--http <ADDR>] [--max-tool-result-bytes N]
-           [--profile minimal|standard|full]
+           [--profile discrete|minimal|standard|full]
            [--strip-tool-descriptions MODE]
-           [--mega-tool | --no-mega-tool] [--wrapper-cache-size N]
+           [--legacy-compact-tool | --mega-tool | --no-mega-tool]
+           [--wrapper-cache-size N]
 
   status   [--source PATH] [--branch NAME|auto] [--mcp-url <URL>]
 
@@ -453,7 +492,8 @@ heliosdb-codekb-mcp <SUBCOMMAND>
 
   config   show | set-default-mode <MODE> | path |
            set-serve [--profile PROFILE] [--strip-tool-descriptions MODE]
-                     [--mega-tool | --no-mega-tool] [--wrapper-cache-size N]
+                     [--legacy-compact-tool | --mega-tool | --no-mega-tool]
+                     [--wrapper-cache-size N]
 ```
 
 ## Why a separate binary

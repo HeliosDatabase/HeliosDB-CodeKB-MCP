@@ -6,9 +6,9 @@
 //! default_mode = "global"            # used when `init` is invoked without --mode
 //!
 //! [serve]
-//! profile = "standard"               # minimal | standard | full (default standard)
-//! strip_tool_descriptions = "200"    # int | "none" | "all"
-//! mega_tool = true                    # collapse tools/list to one `helios` tool
+//! profile = "discrete"               # discrete | minimal | standard | full (default discrete)
+//! strip_tool_descriptions = "none"   # int | "none" | "all"
+//! mega_tool = false                   # legacy compact `helios(action,args)` mode (--legacy-compact-tool)
 //! wrapper_cache_size = 128            # per-process wrapper result cache
 //!
 //! [kbs."/abs/path/to/source"]
@@ -60,19 +60,19 @@ pub struct StoredKb {
 /// User-level defaults for `Commands::Serve`. CLI flags override these.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ServeConfig {
-    /// MCP tool-surface profile: `minimal` | `standard` | `full`.
-    /// `None` ⇒ binary falls back to `standard`.
+    /// MCP tool-surface profile: `discrete` | `minimal` | `standard` | `full`.
+    /// `None` ⇒ binary falls back to `discrete` (10 orthogonal tools).
     pub profile: Option<String>,
     /// How much of each tool's `description` to keep in `tools/list`.
     /// Accepts an integer (cap at N bytes), `"none"`, or `"all"`.
-    /// `None` ⇒ binary falls back to `"200"`.
+    /// `None` ⇒ `"none"` in discrete mode, `"200"` in legacy profile mode.
     pub strip_tool_descriptions: Option<String>,
     /// Collapse the advertised tool surface to one `helios(action,args)`
-    /// gateway. `None` lets the binary choose: compact by default for
-    /// fresh installs, profile mode when an explicit profile was saved.
+    /// gateway (`--legacy-compact-tool` / `--mega-tool`). Default `false`
+    /// (discrete 10-tool surface).
     pub mega_tool: Option<bool>,
     /// Per-process wrapper result cache capacity. `None` falls back to
-    /// 128 in mega mode and 0 in profile mode.
+    /// 128 in discrete/compact mode and 0 in legacy profile mode.
     pub wrapper_cache_size: Option<usize>,
 }
 

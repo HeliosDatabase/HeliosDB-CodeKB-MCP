@@ -509,6 +509,10 @@ fn find_meta(name: &str) -> Option<&'static ToolMeta> {
     TOOLS.iter().find(|tool| tool.name == name)
 }
 
+pub(crate) fn is_read_only_tool(name: &str) -> bool {
+    find_meta(name).is_some_and(|meta| meta.read_only)
+}
+
 fn annotations_for(meta: &ToolMeta) -> JsonValue {
     json!({
         "title": meta.title,

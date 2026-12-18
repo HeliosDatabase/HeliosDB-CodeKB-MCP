@@ -589,7 +589,7 @@ fn concurrent_status_mcp_route_notifications_and_mega_cap() {
     env.run_ok(&["init", "--source", env.source.to_str().unwrap(), "--ingest"]);
 
     // Serve in default mega-tool mode with tight result cap.
-    let srv = env.spawn_http(&["--max-tool-result-bytes", "512"]);
+    let srv = env.spawn_http(&["--legacy-compact-tool", "--max-tool-result-bytes", "512"]);
 
     // 1. Concurrent `status --source` succeeds while server holds DB writer lock.
     let status_out = env.run_ok(&[

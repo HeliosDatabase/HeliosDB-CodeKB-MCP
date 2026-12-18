@@ -32,6 +32,7 @@ use heliosdb_nano::EmbeddedDatabase;
 mod artifacts;
 mod checkpoint;
 mod config;
+mod discrete_tools;
 mod distill;
 mod doc_search;
 mod drift;
@@ -98,15 +99,12 @@ enum Commands {
         #[arg(long, value_name = "N", default_value_t = 0)]
         max_tool_result_bytes: usize,
 
-        /// MCP tool-surface profile: `minimal` | `standard` | `full`.
-        /// Filters which tools appear in `tools/list` responses to
-        /// shrink the per-turn cache cost (~96 k tokens dominated by
-        /// tool descriptions on Haiku; `bench/README.md`). The
-        /// dispatch path is unchanged — every `tools/call` still
-        /// reaches the engine regardless of profile.
-        ///
-        /// Falls back to `[serve] profile` in the config TOML if not
-        /// passed, then to `standard`.
+        /// MCP tool-surface profile: `discrete` | `minimal` | `standard` | `full`.
+        /// Default `discrete` advertises 10 orthogonal `verb_noun` tools
+        /// with strict JSON Schema 2020-12 input/output schemas and MCP
+        /// annotations. Legacy `minimal` | `standard` | `full` profiles
+        /// expose the engine + wrapper catalogue. Dispatch always accepts
+        /// both discrete and legacy tool names.
         #[arg(long, value_name = "PROFILE")]
         profile: Option<String>,
 
@@ -115,26 +113,24 @@ enum Commands {
         /// at N bytes, no marker), `none` (pass through), or `all`
         /// (drop entirely — violates strict MCP spec).
         ///
-        /// Falls back to `[serve] strip_tool_descriptions` in the
-        /// config TOML if not passed, then to `200`.
+        /// Defaults to `none` in discrete mode and `200` in legacy
+        /// profile mode.
         #[arg(long, value_name = "MODE")]
         strip_tool_descriptions: Option<String>,
 
-        /// Collapse every tool — plugin wrappers AND engine read-only
-        /// tools — behind one `helios(action, args)` dispatcher.
-        /// `tools/list` returns only the mega-tool entry (~500 bytes
-        /// vs ~16 KB), eliminating the per-turn cache-read overhead
-        /// that dominates MCP cost on small models. The agent calls
-        /// `helios(action="list_actions")` once on demand to fetch
-        /// the per-action schema catalogue. Implies that callers
-        /// dispatch all reads through one tool name — measure both
-        /// modes and pick per project.
-        #[arg(long, default_value_t = false, conflicts_with = "no_mega_tool")]
+        /// Legacy compact gateway: collapse tools behind the single
+        /// `helios(action, args)` dispatcher (`--mega-tool` alias).
+        /// Default is off (10 discrete orthogonal tools).
+        #[arg(
+            long = "legacy-compact-tool",
+            visible_alias = "mega-tool",
+            default_value_t = false,
+            conflicts_with = "no_mega_tool"
+        )]
         mega_tool: bool,
 
-        /// Force profile-mode tools/list even when config/defaults
-        /// would enable the one-tool gateway. Useful for debugging
-        /// and for clients that depend on per-tool JSON schemas.
+        /// Force discrete/profile tools/list even if `[serve] mega_tool = true`
+        /// is persisted in config.toml.
         #[arg(long, default_value_t = false)]
         no_mega_tool: bool,
 
@@ -484,11 +480,16 @@ enum ConfigAction {
     Path,
     /// Set serve defaults persisted in the user-level config TOML.
     SetServe {
-        #[arg(long, value_parser = ["minimal", "standard", "full"])]
+        #[arg(long, value_parser = ["discrete", "minimal", "standard", "full"])]
         profile: Option<String>,
         #[arg(long, value_name = "MODE")]
         strip_tool_descriptions: Option<String>,
-        #[arg(long, default_value_t = false, conflicts_with = "no_mega_tool")]
+        #[arg(
+            long = "legacy-compact-tool",
+            visible_alias = "mega-tool",
+            default_value_t = false,
+            conflicts_with = "no_mega_tool"
+        )]
         mega_tool: bool,
         #[arg(long, default_value_t = false)]
         no_mega_tool: bool,
@@ -646,11 +647,11 @@ async fn main() -> Result<()> {
                     let base_ref = if git_base.is_some() {
                         git_base.as_deref()
                     } else if resolved_branch != "main" {
-                        auto_detect_git_diff_base(&canonical_source, parent_hint)
+                        kb::auto_detect_git_diff_base(&canonical_source, parent_hint)
                     } else {
                         None
                     };
-                    combined.extend(collect_git_changed_paths(
+                    combined.extend(kb::collect_git_changed_paths(
                         &canonical_source,
                         base_ref,
                         git_changed,
@@ -835,17 +836,26 @@ async fn serve(
     let profile_str = cli_profile
         .map(str::to_string)
         .or_else(|| cfg.serve.profile.clone())
-        .unwrap_or_else(|| "standard".to_string());
+        .unwrap_or_else(|| "discrete".to_string());
+    let profile = mcp_trim::Profile::parse(&profile_str).map_err(|e| anyhow::anyhow!(e))?;
+    let default_strip = if profile == mcp_trim::Profile::Discrete {
+        "none"
+    } else {
+        "200"
+    };
     let strip_str = cli_strip
         .map(str::to_string)
         .or_else(|| cfg.serve.strip_tool_descriptions.clone())
-        .unwrap_or_else(|| "200".to_string());
-    let profile = mcp_trim::Profile::parse(&profile_str).map_err(|e| anyhow::anyhow!(e))?;
+        .unwrap_or_else(|| default_strip.to_string());
     let strip_desc = mcp_trim::StripDescMode::parse(&strip_str).map_err(|e| anyhow::anyhow!(e))?;
     let mega_tool = resolve_mega_tool(cli_mega_tool, cli_profile, &cfg);
     let wrapper_cache_size = cli_wrapper_cache_size
         .or(cfg.serve.wrapper_cache_size)
-        .unwrap_or(if mega_tool { 128 } else { 0 });
+        .unwrap_or(if mega_tool || profile == mcp_trim::Profile::Discrete {
+            128
+        } else {
+            0
+        });
     wrappers::set_cache_capacity(wrapper_cache_size);
 
     tracing::info!(
@@ -862,6 +872,12 @@ async fn serve(
         )
     })?);
 
+    let runtime_ctx = Arc::new(discrete_tools::RuntimeContext::new(
+        canonical_source,
+        spec.kb_dir.clone(),
+        spec.mode,
+    ));
+
     let gateway_cfg = GatewayCfg {
         profile,
         strip_desc,
@@ -871,6 +887,7 @@ async fn serve(
         // combination. Stdio full+none used to skip the gateway; it still
         // skips injection and plugin dispatch, but tools/list is annotated.
         inject_plugin_tools: true,
+        runtime_ctx: Some(runtime_ctx),
     };
 
     match http {
@@ -950,22 +967,46 @@ fn is_loopback_http_bind(addr: &str) -> bool {
         .unwrap_or(false)
 }
 
-fn resolve_mega_tool(cli_mega_tool: Option<bool>, cli_profile: Option<&str>, cfg: &Config) -> bool {
+const DEFAULT_PROTOCOL_VERSION: &str = "2026-07-28";
+const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &[
+    "2026-07-28",
+    "2025-11-25",
+    "2025-06-18",
+    "2025-03-26",
+    "2024-11-05",
+];
+const DISCOVERY_TTL_MS: u64 = 300_000;
+const READ_TTL_MS: u64 = 60_000;
+
+fn is_supported_protocol_version(ver: &str) -> bool {
+    SUPPORTED_PROTOCOL_VERSIONS.contains(&ver)
+}
+
+fn negotiate_protocol_version(params: &serde_json::Value) -> &'static str {
+    if let Some(req_ver) = params.get("protocolVersion").and_then(|v| v.as_str()) {
+        if let Some(&matched) = SUPPORTED_PROTOCOL_VERSIONS.iter().find(|&&v| v == req_ver) {
+            return matched;
+        }
+    }
+    DEFAULT_PROTOCOL_VERSION
+}
+
+fn resolve_mega_tool(
+    cli_mega_tool: Option<bool>,
+    _cli_profile: Option<&str>,
+    cfg: &Config,
+) -> bool {
     if let Some(v) = cli_mega_tool {
         return v;
     }
     if let Some(v) = cfg.serve.mega_tool {
         return v;
     }
-    // Preserve explicit profile-mode intent. Existing users that saved
-    // [serve] profile = "minimal|standard|full" keep seeing a per-tool
-    // catalogue unless they opt into mega_tool.
-    !(cli_profile.is_some() || cfg.serve.profile.is_some())
+    false
 }
 
-/// Per-serve gateway config. Cheap to clone (`Copy` on the inner enums,
-/// plain `usize`) — fits in a tower `Extension`.
-#[derive(Clone, Copy)]
+/// Per-serve gateway config. Cheap to clone (`Arc` around RuntimeContext).
+#[derive(Clone)]
 struct GatewayCfg {
     profile: mcp_trim::Profile,
     strip_desc: mcp_trim::StripDescMode,
@@ -976,39 +1017,79 @@ struct GatewayCfg {
     /// full+none keeps the engine catalogue and dispatch, then annotates
     /// whatever the engine advertised.
     inject_plugin_tools: bool,
+    runtime_ctx: Option<Arc<discrete_tools::RuntimeContext>>,
 }
 
 impl GatewayCfg {
     /// `true` when no catalogue filtering, description shortening, or
-    /// result trimming is requested and mega-tool mode is off. Stdio
-    /// then keeps the engine tool list and dispatch. `tools/list` is
-    /// still annotated. HTTP keeps injecting plugin wrappers.
+    /// result trimming is requested and mega-tool mode is off.
     fn is_passthrough(&self) -> bool {
         !self.mega_tool
             && self.profile == mcp_trim::Profile::Full
             && matches!(self.strip_desc, mcp_trim::StripDescMode::None)
             && self.max_tool_result_bytes == 0
     }
+
+    fn surface_label(&self) -> String {
+        if self.mega_tool {
+            "legacy-compact".to_string()
+        } else if self.profile == mcp_trim::Profile::Discrete {
+            "discrete".to_string()
+        } else {
+            format!("profile:{}", self.profile.as_str())
+        }
+    }
+}
+
+fn build_tools_list_array(
+    db: &heliosdb_nano::EmbeddedDatabase,
+    cfg: &GatewayCfg,
+) -> Vec<serde_json::Value> {
+    if cfg.mega_tool {
+        return vec![wrappers::mega_tool_descriptor()];
+    }
+    if cfg.profile == mcp_trim::Profile::Discrete {
+        let raw_list = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 0,
+            "result": {
+                "tools": discrete_tools::discrete_tools_descriptors()
+            }
+        });
+        let trimmed = mcp_trim::trim_tools_list_wire(
+            &raw_list.to_string(),
+            mcp_trim::Profile::Full,
+            cfg.strip_desc,
+        );
+        return serde_json::from_str::<serde_json::Value>(&trimmed)
+            .ok()
+            .and_then(|v| v.get("result")?.get("tools")?.as_array().cloned())
+            .unwrap_or_else(discrete_tools::discrete_tools_descriptors);
+    }
+
+    let engine_resp = heliosdb_nano::mcp::rpc::handle_rpc_with_db(
+        db,
+        heliosdb_nano::mcp::rpc::RpcRequest {
+            jsonrpc: "2.0".to_string(),
+            id: Some(serde_json::json!(0)),
+            method: "tools/list".to_string(),
+            params: serde_json::json!({}),
+        },
+    );
+    let raw = serde_json::to_string(&engine_resp).unwrap_or_default();
+    let rewritten = apply_gateway_rewrite(&raw, "tools/list", cfg);
+    serde_json::from_str::<serde_json::Value>(&rewritten)
+        .ok()
+        .and_then(|v| v.get("result")?.get("tools")?.as_array().cloned())
+        .unwrap_or_default()
 }
 
 /// Apply the gateway's wire-level rewrites to a serialized JSON-RPC
 /// response based on the original request method. Used by both
 /// transports so they stay in lockstep.
-///
-/// Order for `tools/list`:
-/// * mega-tool mode: replace the entire result.tools array with the
-///   single `helios` descriptor — bypasses the engine catalogue
-///   entirely (smallest payload).
-/// * normal mode: engine → optional plugin wrappers → annotations and
-///   schema descriptions → profile filter + description strip.
-///   Injection comes BEFORE filtering so the profile's allow list
-///   applies symmetrically to plugin and engine tools. Enrichment
-///   comes BEFORE stripping so `--strip-tool-descriptions` still
-///   shortens the final description text.
 fn apply_gateway_rewrite(json: &str, method: &str, cfg: &GatewayCfg) -> String {
     match method {
         "tools/list" if cfg.mega_tool => {
-            // Replace the tools array with [mega_tool_descriptor].
             let mut parsed: serde_json::Value = match serde_json::from_str(json) {
                 Ok(v) => v,
                 Err(_) => return json.to_string(),
@@ -1021,6 +1102,20 @@ fn apply_gateway_rewrite(json: &str, method: &str, cfg: &GatewayCfg) -> String {
             }
             let listed = serde_json::to_string(&parsed).unwrap_or_else(|_| json.to_string());
             tool_meta::enrich_tools_list_wire(&listed)
+        }
+        "tools/list" if cfg.profile == mcp_trim::Profile::Discrete => {
+            let mut parsed: serde_json::Value = match serde_json::from_str(json) {
+                Ok(v) => v,
+                Err(_) => return json.to_string(),
+            };
+            if let Some(result) = parsed.get_mut("result").and_then(|r| r.as_object_mut()) {
+                result.insert(
+                    "tools".to_string(),
+                    serde_json::Value::Array(discrete_tools::discrete_tools_descriptors()),
+                );
+            }
+            let listed = serde_json::to_string(&parsed).unwrap_or_else(|_| json.to_string());
+            mcp_trim::trim_tools_list_wire(&listed, mcp_trim::Profile::Full, cfg.strip_desc)
         }
         "tools/list" => {
             let listed = if cfg.inject_plugin_tools {
@@ -1048,11 +1143,150 @@ fn apply_gateway_rewrite(json: &str, method: &str, cfg: &GatewayCfg) -> String {
     }
 }
 
-/// Mega-tool dispatch on the incoming RpcRequest. Returns
-/// `Some(wire_response_json)` when the request was a `tools/call
-/// helios(...)` and was handled (either by a plugin handler or by
-/// resolving + routing to the engine via `handle_rpc_with_db`).
-/// Returns `None` when the request isn't a mega-tool call.
+fn is_mutating_tool_call(tool_name: Option<&str>, args: Option<&serde_json::Value>) -> bool {
+    let Some(name) = tool_name else {
+        return false;
+    };
+    if discrete_tools::is_discrete_tool(name) {
+        return !discrete_tools::is_read_only_tool(name);
+    }
+    if wrappers::is_plugin_tool(name) {
+        return false;
+    }
+    if name == wrappers::MEGA_TOOL_NAME {
+        let action = args
+            .and_then(|a| a.get("action"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        if let Some(resolved) = wrappers::resolve_action_name(action) {
+            return is_mutating_tool_call(Some(resolved), args.and_then(|a| a.get("args")));
+        }
+        return false;
+    }
+    !tool_meta::is_read_only_tool(name)
+}
+
+fn stamp_mcp_2026_metadata(
+    json: &str,
+    method: &str,
+    tool_name: Option<&str>,
+    tool_args: Option<&serde_json::Value>,
+    req_meta: Option<&serde_json::Value>,
+) -> String {
+    let mut parsed: serde_json::Value = match serde_json::from_str(json) {
+        Ok(v) => v,
+        Err(_) => return json.to_string(),
+    };
+    let Some(result) = parsed.get_mut("result").and_then(|r| r.as_object_mut()) else {
+        return json.to_string();
+    };
+
+    let (ttl_ms, cache_scope) = match method {
+        "initialize" | "server/discover" | "tools/list" | "resources/list" => {
+            (Some(DISCOVERY_TTL_MS), Some("server"))
+        }
+        "resources/read" => (Some(READ_TTL_MS), Some("workspace")),
+        "tools/call" => {
+            if is_mutating_tool_call(tool_name, tool_args) {
+                (Some(0), Some("none"))
+            } else {
+                (Some(READ_TTL_MS), Some("workspace"))
+            }
+        }
+        _ => (None, None),
+    };
+
+    if let (Some(ttl), Some(scope)) = (ttl_ms, cache_scope) {
+        result
+            .entry("resultType".to_string())
+            .or_insert_with(|| serde_json::json!("complete"));
+        result
+            .entry("ttlMs".to_string())
+            .or_insert_with(|| serde_json::json!(ttl));
+        result
+            .entry("cacheScope".to_string())
+            .or_insert_with(|| serde_json::json!(scope));
+
+        let mut meta_obj = result
+            .get("_meta")
+            .and_then(|m| m.as_object())
+            .cloned()
+            .unwrap_or_default();
+        if let Some(client_meta) = req_meta.and_then(|m| m.as_object()) {
+            for (k, v) in client_meta {
+                meta_obj.entry(k.clone()).or_insert_with(|| v.clone());
+            }
+        }
+        meta_obj
+            .entry("resultType".to_string())
+            .or_insert_with(|| serde_json::json!("complete"));
+        meta_obj
+            .entry("ttlMs".to_string())
+            .or_insert_with(|| serde_json::json!(ttl));
+        meta_obj
+            .entry("cacheScope".to_string())
+            .or_insert_with(|| serde_json::json!(scope));
+        result.insert("_meta".to_string(), serde_json::Value::Object(meta_obj));
+    }
+
+    serde_json::to_string(&parsed).unwrap_or_else(|_| json.to_string())
+}
+
+fn server_discover_response(
+    db: &heliosdb_nano::EmbeddedDatabase,
+    req: &heliosdb_nano::mcp::rpc::RpcRequest,
+    cfg: &GatewayCfg,
+) -> String {
+    let id = req.id.clone().unwrap_or(serde_json::Value::Null);
+    let protocol_version = negotiate_protocol_version(&req.params);
+    let tools = build_tools_list_array(db, cfg);
+    let tool_count = tools.len();
+    let payload = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "result": {
+            "protocolVersion": protocol_version,
+            "supportedProtocolVersions": [
+                "2026-07-28",
+                "2025-11-25",
+                "2025-06-18",
+                "2025-03-26"
+            ],
+            "serverInfo": {
+                "name": "heliosdb-codekb-mcp",
+                "version": env!("CARGO_PKG_VERSION"),
+                "mcpName": "io.github.HeliosDatabase/heliosdb-codekb-mcp",
+                "engine": {
+                    "name": "heliosdb-nano",
+                    "version": discrete_tools::embedded_nano_version()
+                }
+            },
+            "capabilities": {
+                "tools": { "listChanged": false },
+                "resources": { "subscribe": false, "listChanged": false },
+                "discovery": { "stateless": true, "deterministic": true }
+            },
+            "toolSurface": cfg.surface_label(),
+            "tools": tools,
+            "toolCount": tool_count,
+            "stateless": true,
+            "resultType": "complete",
+            "ttlMs": DISCOVERY_TTL_MS,
+            "cacheScope": "server",
+            "_meta": {
+                "protocolVersion": protocol_version,
+                "resultType": "complete",
+                "ttlMs": DISCOVERY_TTL_MS,
+                "cacheScope": "server"
+            }
+        }
+    });
+    serde_json::to_string(&payload).unwrap_or_default()
+}
+
+/// Mega-tool dispatch on the incoming RpcRequest when `--legacy-compact-tool`
+/// (`--mega-tool`) is active. Returns `Some(wire_response_json)` when the
+/// request was a `tools/call` targeting `helios`, `None` otherwise.
 fn mega_tool_dispatch(
     db: &heliosdb_nano::EmbeddedDatabase,
     req: &heliosdb_nano::mcp::rpc::RpcRequest,
@@ -1081,7 +1315,6 @@ fn mega_tool_dispatch(
         }
     };
     let sub_args = args.get("args").cloned().unwrap_or(serde_json::json!({}));
-    // 1. list_actions + plugin actions → dispatch_mega returns Some.
     if let Some(result) = wrappers::dispatch_mega(db, &action, &sub_args) {
         let raw = match result {
             Ok(v) => plugin_success_response(id, v),
@@ -1089,8 +1322,6 @@ fn mega_tool_dispatch(
         };
         return Some(apply_gateway_rewrite(&raw, "tools/call", cfg));
     }
-    // 2. Engine action — resolve to its full tool name and route
-    //    through handle_rpc_with_db with a rewritten tools/call.
     if let Some(engine_tool) = wrappers::resolve_action_name(&action) {
         let inner_req = heliosdb_nano::mcp::rpc::RpcRequest {
             jsonrpc: "2.0".to_string(),
@@ -1118,32 +1349,83 @@ fn dispatch_rpc_with_gateway(
     req: heliosdb_nano::mcp::rpc::RpcRequest,
     cfg: &GatewayCfg,
 ) -> String {
-    if let Some(mega_resp) = mega_tool_dispatch(db, &req, cfg) {
-        return mega_resp;
-    }
-
     let method = req.method.clone();
-    let id = req.id.clone().unwrap_or(serde_json::Value::Null);
+    let req_meta = req.params.get("_meta").cloned();
+    let call_name = if method == "tools/call" {
+        tools_call_name(&req.params).map(str::to_string)
+    } else {
+        None
+    };
+    let call_args = if method == "tools/call" {
+        req.params.get("arguments").cloned()
+    } else {
+        None
+    };
 
-    if method == "tools/call" && cfg.inject_plugin_tools {
-        if let Some(name) = tools_call_name(&req.params) {
-            let sub_args = req
-                .params
-                .get("arguments")
-                .unwrap_or(&serde_json::Value::Null);
-            if let Some(result) = wrappers::dispatch(db, name, sub_args) {
-                let raw = match result {
-                    Ok(v) => plugin_success_response(id, v),
-                    Err(msg) => plugin_handler_error_response(id, msg),
-                };
-                return apply_gateway_rewrite(&raw, "tools/call", cfg);
+    let raw_out = if method == "server/discover" {
+        server_discover_response(db, &req, cfg)
+    } else if method == "initialize" {
+        let negotiated = negotiate_protocol_version(&req.params);
+        let resp = heliosdb_nano::mcp::rpc::handle_rpc_with_db(db, req);
+        let mut parsed = serde_json::to_value(&resp).unwrap_or_default();
+        if let Some(result) = parsed.get_mut("result").and_then(|r| r.as_object_mut()) {
+            result.insert(
+                "protocolVersion".to_string(),
+                serde_json::Value::String(negotiated.to_string()),
+            );
+        }
+        serde_json::to_string(&parsed).unwrap_or_default()
+    } else if let Some(mega_resp) = mega_tool_dispatch(db, &req, cfg) {
+        mega_resp
+    } else {
+        let id = req.id.clone().unwrap_or(serde_json::Value::Null);
+        let mut handled: Option<String> = None;
+
+        if method == "tools/call" {
+            if let Some(name) = tools_call_name(&req.params) {
+                let sub_args = req
+                    .params
+                    .get("arguments")
+                    .unwrap_or(&serde_json::Value::Null);
+                if let Some(result) = discrete_tools::dispatch_discrete(
+                    db,
+                    cfg.runtime_ctx.as_deref(),
+                    name,
+                    sub_args,
+                ) {
+                    let raw = match result {
+                        Ok(v) => discrete_success_response(id.clone(), v),
+                        Err(msg) => plugin_handler_error_response(id.clone(), msg),
+                    };
+                    handled = Some(apply_gateway_rewrite(&raw, "tools/call", cfg));
+                } else if cfg.inject_plugin_tools {
+                    if let Some(result) = wrappers::dispatch(db, name, sub_args) {
+                        let raw = match result {
+                            Ok(v) => plugin_success_response(id.clone(), v),
+                            Err(msg) => plugin_handler_error_response(id.clone(), msg),
+                        };
+                        handled = Some(apply_gateway_rewrite(&raw, "tools/call", cfg));
+                    }
+                }
             }
         }
-    }
 
-    let resp = heliosdb_nano::mcp::rpc::handle_rpc_with_db(db, req);
-    let json = serde_json::to_string(&resp).unwrap_or_default();
-    apply_gateway_rewrite(&json, &method, cfg)
+        if let Some(out) = handled {
+            out
+        } else {
+            let resp = heliosdb_nano::mcp::rpc::handle_rpc_with_db(db, req);
+            let json = serde_json::to_string(&resp).unwrap_or_default();
+            apply_gateway_rewrite(&json, &method, cfg)
+        }
+    };
+
+    stamp_mcp_2026_metadata(
+        &raw_out,
+        &method,
+        call_name.as_deref(),
+        call_args.as_ref(),
+        req_meta.as_ref(),
+    )
 }
 
 /// Extract `params.name` from a `tools/call` request so the dispatch
@@ -1151,6 +1433,16 @@ fn dispatch_rpc_with_gateway(
 /// runs. Returns `None` for missing / non-string `name`.
 fn tools_call_name(params: &serde_json::Value) -> Option<&str> {
     params.get("name").and_then(|v| v.as_str())
+}
+
+fn discrete_success_response(id: serde_json::Value, value: serde_json::Value) -> String {
+    let envelope = discrete_tools::wrap_discrete_call_result(value);
+    serde_json::to_string(&serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "result": envelope,
+    }))
+    .unwrap_or_else(|_| String::new())
 }
 
 /// Build a JSON-RPC `result` envelope for a successful plugin
@@ -1166,10 +1458,7 @@ fn plugin_success_response(id: serde_json::Value, value: serde_json::Value) -> S
 }
 
 /// Build a JSON-RPC `result` envelope marked `isError: true` for a
-/// plugin handler's user-facing failure. Note: this is NOT the
-/// JSON-RPC error frame (`-32xxx` codes) — MCP carries handler
-/// failures inside `result.isError`, leaving the JSON-RPC error
-/// frame for protocol-level problems.
+/// plugin handler's user-facing failure.
 fn plugin_handler_error_response(id: serde_json::Value, msg: String) -> String {
     let envelope = wrappers::wrap_call_error(msg);
     serde_json::to_string(&serde_json::json!({
@@ -1180,11 +1469,96 @@ fn plugin_handler_error_response(id: serde_json::Value, msg: String) -> String {
     .unwrap_or_else(|_| String::new())
 }
 
+fn header_str<'a>(
+    headers: &'a axum::http::HeaderMap,
+    name: &str,
+) -> std::result::Result<Option<&'a str>, String> {
+    let Some(val) = headers.get(name) else {
+        return Ok(None);
+    };
+    val.to_str()
+        .map(|s| Some(s.trim()))
+        .map_err(|_| format!("header `{name}` is not valid ASCII/UTF-8"))
+}
+
+/// Enforce MCP 2026-07-28 HTTP header-vs-JSON-RPC body consistency.
+/// Returns `Err(reason)` mapped to JSON-RPC `-32020` (HTTP 400).
+fn validate_mcp_http_headers(
+    headers: &axum::http::HeaderMap,
+    req: &heliosdb_nano::mcp::rpc::RpcRequest,
+) -> std::result::Result<Option<String>, String> {
+    let hdr_proto = header_str(headers, "MCP-Protocol-Version")?;
+    if let Some(proto) = hdr_proto {
+        if !is_supported_protocol_version(proto) {
+            return Err(format!("unsupported MCP-Protocol-Version header `{proto}`"));
+        }
+        if let Some(body_proto) = req.params.get("protocolVersion").and_then(|v| v.as_str()) {
+            if body_proto != proto {
+                return Err(format!(
+                    "MCP-Protocol-Version header `{proto}` does not match params.protocolVersion `{body_proto}`"
+                ));
+            }
+        }
+        if let Some(meta_proto) = req
+            .params
+            .get("_meta")
+            .and_then(|m| m.get("protocolVersion"))
+            .and_then(|v| v.as_str())
+        {
+            if meta_proto != proto {
+                return Err(format!(
+                    "MCP-Protocol-Version header `{proto}` does not match params._meta.protocolVersion `{meta_proto}`"
+                ));
+            }
+        }
+    }
+
+    if let Some(hdr_method) = header_str(headers, "Mcp-Method")? {
+        if hdr_method != req.method {
+            return Err(format!(
+                "Mcp-Method header `{hdr_method}` does not match JSON-RPC method `{}`",
+                req.method
+            ));
+        }
+    }
+
+    if let Some(hdr_name) = header_str(headers, "Mcp-Name")? {
+        match req.method.as_str() {
+            "tools/call" => {
+                let body_name = req.params.get("name").and_then(|v| v.as_str());
+                if body_name != Some(hdr_name) {
+                    return Err(format!(
+                        "Mcp-Name header `{hdr_name}` does not match params.name `{}`",
+                        body_name.unwrap_or("<missing>")
+                    ));
+                }
+            }
+            "resources/read" => {
+                let body_uri = req.params.get("uri").and_then(|v| v.as_str());
+                if body_uri != Some(hdr_name) {
+                    return Err(format!(
+                        "Mcp-Name header `{hdr_name}` does not match params.uri `{}`",
+                        body_uri.unwrap_or("<missing>")
+                    ));
+                }
+            }
+            other => {
+                return Err(format!(
+                    "Mcp-Name header `{hdr_name}` is inconsistent with method `{other}`"
+                ));
+            }
+        }
+    }
+
+    Ok(hdr_proto.map(str::to_string))
+}
+
 /// Build an axum `Router<()>` that mirrors the engine's `mcp_router`
 /// shape while interposing our gateway on `POST /` and `POST /mcp`,
-/// and augmenting `GET /info` with wrapper cache telemetry.
+/// enforcing MCP 2026-07-28 HTTP rules, and augmenting `GET /info`.
 fn build_http_gateway_router(db: Arc<EmbeddedDatabase>, cfg: GatewayCfg) -> axum::Router {
     use axum::extract::{Extension, State};
+    use axum::http::{header, HeaderValue, StatusCode};
     use axum::response::IntoResponse;
     use axum::routing::{get, post};
     use axum::Json;
@@ -1195,11 +1569,33 @@ fn build_http_gateway_router(db: Arc<EmbeddedDatabase>, cfg: GatewayCfg) -> axum
     async fn gateway_post(
         State(state): State<McpState>,
         Extension(cfg): Extension<GatewayCfg>,
+        headers: axum::http::HeaderMap,
         Json(req): Json<RpcRequest>,
     ) -> impl IntoResponse {
+        let validated_proto = match validate_mcp_http_headers(&headers, &req) {
+            Ok(proto) => proto,
+            Err(reason) => {
+                let err_body = serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": req.id.unwrap_or(serde_json::Value::Null),
+                    "error": {
+                        "code": -32020,
+                        "message": reason,
+                    }
+                })
+                .to_string();
+                return (
+                    StatusCode::BAD_REQUEST,
+                    [(header::CONTENT_TYPE, "application/json")],
+                    err_body,
+                )
+                    .into_response();
+            }
+        };
+
         // JSON-RPC 2.0 notifications carry no `id` and expect no RPC body.
         if req.id.is_none() {
-            return axum::http::StatusCode::ACCEPTED.into_response();
+            return StatusCode::ACCEPTED.into_response();
         }
 
         let db = Arc::clone(&state.db);
@@ -1213,12 +1609,36 @@ fn build_http_gateway_router(db: Arc<EmbeddedDatabase>, cfg: GatewayCfg) -> axum
                     )
                 });
 
-        (
-            axum::http::StatusCode::OK,
-            [(axum::http::header::CONTENT_TYPE, "application/json")],
+        let proto_val = validated_proto.unwrap_or_else(|| DEFAULT_PROTOCOL_VERSION.to_string());
+        let mut resp = (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, "application/json")],
             out,
         )
-            .into_response()
+            .into_response();
+        if let Ok(hv) = HeaderValue::from_str(&proto_val) {
+            resp.headers_mut().insert("MCP-Protocol-Version", hv);
+        }
+        resp
+    }
+
+    async fn mcp_method_not_allowed() -> impl IntoResponse {
+        (
+            StatusCode::METHOD_NOT_ALLOWED,
+            [(header::ALLOW, "POST")],
+            "Method Not Allowed: POST JSON-RPC 2.0 to /mcp",
+        )
+    }
+
+    async fn gateway_health() -> impl IntoResponse {
+        (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "status": "ok",
+                "version": env!("CARGO_PKG_VERSION"),
+                "nano_version": discrete_tools::embedded_nano_version()
+            })),
+        )
     }
 
     async fn gateway_info(
@@ -1226,7 +1646,7 @@ fn build_http_gateway_router(db: Arc<EmbeddedDatabase>, cfg: GatewayCfg) -> axum
         headers: axum::http::HeaderMap,
     ) -> impl IntoResponse {
         let resp = handle_info(State(state), headers).await;
-        if resp.status() != axum::http::StatusCode::OK {
+        if resp.status() != StatusCode::OK {
             return resp;
         }
         let (mut parts, body) = resp.into_parts();
@@ -1237,7 +1657,7 @@ fn build_http_gateway_router(db: Arc<EmbeddedDatabase>, cfg: GatewayCfg) -> axum
             if let Some(obj) = info.as_object_mut() {
                 obj.insert("wrapper_cache".to_string(), wrappers::cache_stats_json());
             }
-            parts.headers.remove(axum::http::header::CONTENT_LENGTH);
+            parts.headers.remove(header::CONTENT_LENGTH);
             return (parts.status, parts.headers, axum::Json(info)).into_response();
         }
         axum::http::Response::from_parts(parts, axum::body::Body::from(bytes))
@@ -1246,10 +1666,16 @@ fn build_http_gateway_router(db: Arc<EmbeddedDatabase>, cfg: GatewayCfg) -> axum
     let state = McpState::new(db);
     axum::Router::new()
         .route("/", post(gateway_post))
-        .route("/mcp", post(gateway_post))
+        .route(
+            "/mcp",
+            post(gateway_post)
+                .get(mcp_method_not_allowed)
+                .delete(mcp_method_not_allowed),
+        )
         .route("/ws", get(handle_ws_upgrade))
         .route("/sse", get(handle_sse))
         .route("/info", get(gateway_info))
+        .route("/health", get(gateway_health))
         .layer(Extension(cfg))
         .with_state(state)
 }
@@ -1456,16 +1882,16 @@ fn doctor(
     println!("default-mode : {}", cfg.default_mode.as_str());
     println!("model cache : {cache_path} ({cache_state})");
     println!(
-        "serve defaults : profile={} mega_tool={} wrapper_cache_size={}",
-        cfg.serve.profile.as_deref().unwrap_or("(default standard)"),
+        "serve defaults : profile={} legacy_compact_tool={} wrapper_cache_size={}",
+        cfg.serve.profile.as_deref().unwrap_or("(default discrete)"),
         cfg.serve
             .mega_tool
             .map(|v| v.to_string())
-            .unwrap_or_else(|| "(default compact)".to_string()),
+            .unwrap_or_else(|| "(default false)".to_string()),
         cfg.serve
             .wrapper_cache_size
             .map(|v| v.to_string())
-            .unwrap_or_else(|| "(default 128 in compact mode)".to_string())
+            .unwrap_or_else(|| "(default 128 in discrete/compact mode)".to_string())
     );
 
     if let Some(s) = source {
@@ -2401,139 +2827,6 @@ fn run_and_print_ingest(opts: &IngestOptions, explicit_kb: bool) -> Result<()> {
     Ok(())
 }
 
-fn auto_detect_git_diff_base<'a>(
-    source_root: &std::path::Path,
-    candidate: &'a str,
-) -> Option<&'a str> {
-    let head = std::process::Command::new("git")
-        .arg("-C")
-        .arg(source_root)
-        .args(["rev-parse", "--abbrev-ref", "HEAD"])
-        .output()
-        .ok()?;
-    if head.status.success() {
-        let head_name = String::from_utf8_lossy(&head.stdout).trim().to_string();
-        if head_name == candidate {
-            return None;
-        }
-    }
-    let verify = std::process::Command::new("git")
-        .arg("-C")
-        .arg(source_root)
-        .args([
-            "rev-parse",
-            "--verify",
-            "--quiet",
-            &format!("{candidate}^{{commit}}"),
-        ])
-        .output()
-        .ok()?;
-    verify.status.success().then_some(candidate)
-}
-
-/// Collect modified, staged, untracked, and optional `git diff <base>...HEAD`
-/// paths relative to `source_root`. Includes both old and new paths for
-/// renames/copies so deletions and moves are reflected cleanly in the KB.
-fn collect_git_changed_paths(
-    source_root: &std::path::Path,
-    git_base: Option<&str>,
-    include_working_tree: bool,
-) -> Result<Vec<String>> {
-    let toplevel_out = std::process::Command::new("git")
-        .arg("-C")
-        .arg(source_root)
-        .args(["rev-parse", "--show-toplevel"])
-        .output()
-        .with_context(|| format!("invoke git rev-parse in {}", source_root.display()))?;
-    if !toplevel_out.status.success() {
-        bail!(
-            "`--git-changed` / `--git-base` requires a git repository at `{}`: {}",
-            source_root.display(),
-            String::from_utf8_lossy(&toplevel_out.stderr).trim()
-        );
-    }
-    let toplevel_str = String::from_utf8_lossy(&toplevel_out.stdout)
-        .trim()
-        .to_string();
-    let toplevel = std::path::PathBuf::from(&toplevel_str)
-        .canonicalize()
-        .unwrap_or_else(|_| std::path::PathBuf::from(toplevel_str));
-
-    let mut seen = std::collections::HashSet::new();
-    let mut paths = Vec::new();
-    let mut push_repo_rel = |p: &str| {
-        if p.is_empty() {
-            return;
-        }
-        let abs = toplevel.join(p);
-        if let Ok(rel) = abs.strip_prefix(source_root) {
-            let s = rel.to_string_lossy().replace('\\', "/");
-            if !s.is_empty() && seen.insert(s.clone()) {
-                paths.push(s);
-            }
-        }
-    };
-
-    if let Some(base_ref) = git_base {
-        let diff_out = std::process::Command::new("git")
-            .arg("-C")
-            .arg(source_root)
-            .args([
-                "diff",
-                "-z",
-                "--no-renames",
-                "--name-only",
-                &format!("{base_ref}...HEAD"),
-            ])
-            .output()
-            .with_context(|| format!("invoke git diff against `{base_ref}`"))?;
-        if !diff_out.status.success() {
-            bail!(
-                "`git diff {base_ref}...HEAD` failed in `{}`: {}",
-                source_root.display(),
-                String::from_utf8_lossy(&diff_out.stderr).trim()
-            );
-        }
-        for raw in diff_out.stdout.split(|&b| b == 0) {
-            if !raw.is_empty() {
-                push_repo_rel(&String::from_utf8_lossy(raw));
-            }
-        }
-    }
-
-    if include_working_tree {
-        let out = std::process::Command::new("git")
-            .arg("-C")
-            .arg(source_root)
-            .args(["status", "--porcelain", "-z", "-uall"])
-            .output()
-            .with_context(|| format!("invoke git status in {}", source_root.display()))?;
-        if !out.status.success() {
-            bail!(
-                "`git status --porcelain` failed in `{}`: {}",
-                source_root.display(),
-                String::from_utf8_lossy(&out.stderr).trim()
-            );
-        }
-
-        let mut entries = out.stdout.split(|&b| b == 0).peekable();
-        while let Some(raw) = entries.next() {
-            if raw.len() < 4 {
-                continue;
-            }
-            let x = raw[0];
-            let y = raw[1];
-            push_repo_rel(&String::from_utf8_lossy(&raw[3..]));
-            if matches!(x, b'R' | b'C') || matches!(y, b'R' | b'C') {
-                if let Some(orig) = entries.next() {
-                    push_repo_rel(&String::from_utf8_lossy(orig));
-                }
-            }
-        }
-    }
-    Ok(paths)
-}
-
 /// Fork a detached `heliosdb-codekb-mcp ingest --with-embeddings
 /// --force` child. Parent returns immediately. Child writes progress
 /// to `<kb_dir>/quality-progress.json` and stderr to
@@ -2659,4 +2952,131 @@ fn ensure_gitignore_entry(repo_root: &std::path::Path, entry: &str) -> Result<()
     new.push('\n');
     std::fs::write(&path, new).with_context(|| format!("failed to update {}", path.display()))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::{HeaderMap, HeaderValue};
+    use heliosdb_nano::mcp::rpc::RpcRequest;
+
+    #[test]
+    fn resolve_mega_tool_defaults_to_false() {
+        let cfg = Config::default();
+        assert!(!resolve_mega_tool(None, None, &cfg));
+        assert!(resolve_mega_tool(Some(true), None, &cfg));
+        assert!(!resolve_mega_tool(Some(false), None, &cfg));
+    }
+
+    #[test]
+    fn protocol_version_negotiation_supports_2026_07_28_and_prior() {
+        assert_eq!(
+            negotiate_protocol_version(&serde_json::json!({})),
+            "2026-07-28"
+        );
+        assert_eq!(
+            negotiate_protocol_version(&serde_json::json!({"protocolVersion": "2026-07-28"})),
+            "2026-07-28"
+        );
+        assert_eq!(
+            negotiate_protocol_version(&serde_json::json!({"protocolVersion": "2025-11-25"})),
+            "2025-11-25"
+        );
+        assert_eq!(
+            negotiate_protocol_version(&serde_json::json!({"protocolVersion": "2025-06-18"})),
+            "2025-06-18"
+        );
+        assert_eq!(
+            negotiate_protocol_version(&serde_json::json!({"protocolVersion": "2025-03-26"})),
+            "2025-03-26"
+        );
+        assert_eq!(
+            negotiate_protocol_version(&serde_json::json!({"protocolVersion": "2099-01-01"})),
+            "2026-07-28"
+        );
+    }
+
+    #[test]
+    fn header_validation_rejects_mismatches_and_accepts_consistent_headers() {
+        let req = RpcRequest {
+            jsonrpc: "2.0".to_string(),
+            id: Some(serde_json::json!(1)),
+            method: "tools/call".to_string(),
+            params: serde_json::json!({
+                "name": "get_kb_status",
+                "arguments": {},
+                "_meta": { "protocolVersion": "2026-07-28" }
+            }),
+        };
+
+        let mut ok_headers = HeaderMap::new();
+        ok_headers.insert(
+            "MCP-Protocol-Version",
+            HeaderValue::from_static("2026-07-28"),
+        );
+        ok_headers.insert("Mcp-Method", HeaderValue::from_static("tools/call"));
+        ok_headers.insert("Mcp-Name", HeaderValue::from_static("get_kb_status"));
+        assert!(validate_mcp_http_headers(&ok_headers, &req).is_ok());
+
+        let mut bad_method = ok_headers.clone();
+        bad_method.insert("Mcp-Method", HeaderValue::from_static("tools/list"));
+        assert!(validate_mcp_http_headers(&bad_method, &req).is_err());
+
+        let mut bad_name = ok_headers.clone();
+        bad_name.insert("Mcp-Name", HeaderValue::from_static("diff_ast"));
+        assert!(validate_mcp_http_headers(&bad_name, &req).is_err());
+
+        let mut bad_proto = ok_headers.clone();
+        bad_proto.insert(
+            "MCP-Protocol-Version",
+            HeaderValue::from_static("2025-11-25"),
+        );
+        assert!(validate_mcp_http_headers(&bad_proto, &req).is_err());
+    }
+
+    #[test]
+    fn server_discover_and_tools_call_emit_mcp_2026_metadata() {
+        let td = tempfile::tempdir().unwrap();
+        let db = EmbeddedDatabase::new(td.path()).unwrap();
+        let cfg = GatewayCfg {
+            profile: mcp_trim::Profile::Discrete,
+            strip_desc: mcp_trim::StripDescMode::None,
+            max_tool_result_bytes: 0,
+            mega_tool: false,
+            inject_plugin_tools: true,
+            runtime_ctx: None,
+        };
+
+        let disc_req = RpcRequest {
+            jsonrpc: "2.0".to_string(),
+            id: Some(serde_json::json!(10)),
+            method: "server/discover".to_string(),
+            params: serde_json::json!({ "_meta": { "traceId": "abc-123" } }),
+        };
+        let disc_raw = dispatch_rpc_with_gateway(&db, disc_req, &cfg);
+        let disc: serde_json::Value = serde_json::from_str(&disc_raw).unwrap();
+        assert_eq!(disc["result"]["protocolVersion"], "2026-07-28");
+        assert_eq!(disc["result"]["resultType"], "complete");
+        assert_eq!(disc["result"]["ttlMs"], DISCOVERY_TTL_MS);
+        assert_eq!(disc["result"]["cacheScope"], "server");
+        assert_eq!(disc["result"]["toolCount"], 10);
+        assert_eq!(disc["result"]["_meta"]["traceId"], "abc-123");
+
+        let call_req = RpcRequest {
+            jsonrpc: "2.0".to_string(),
+            id: Some(serde_json::json!(11)),
+            method: "tools/call".to_string(),
+            params: serde_json::json!({
+                "name": "get_kb_status",
+                "arguments": {},
+                "_meta": { "traceId": "call-1" }
+            }),
+        };
+        let call_raw = dispatch_rpc_with_gateway(&db, call_req, &cfg);
+        let call: serde_json::Value = serde_json::from_str(&call_raw).unwrap();
+        assert_eq!(call["result"]["resultType"], "complete");
+        assert_eq!(call["result"]["ttlMs"], READ_TTL_MS);
+        assert_eq!(call["result"]["cacheScope"], "workspace");
+        assert_eq!(call["result"]["_meta"]["traceId"], "call-1");
+    }
 }

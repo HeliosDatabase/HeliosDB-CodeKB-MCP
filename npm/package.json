@@ -1,0 +1,40 @@
+{
+  "name": "@heliosdb/codekb-mcp",
+  "version": "0.4.0",
+  "mcpName": "io.github.HeliosDatabase/heliosdb-codekb-mcp",
+  "description": "Local MCP server for code+docs knowledge bases, embedding HeliosDB-Nano.",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/HeliosDatabase/HeliosDB-CodeKB-MCP.git"
+  },
+  "homepage": "https://github.com/HeliosDatabase/HeliosDB-CodeKB-MCP#readme",
+  "bugs": {
+    "url": "https://github.com/HeliosDatabase/HeliosDB-CodeKB-MCP/issues"
+  },
+  "keywords": [
+    "mcp",
+    "model-context-protocol",
+    "heliosdb",
+    "code-search",
+    "graphrag",
+    "ast"
+  ],
+  "bin": {
+    "heliosdb-codekb-mcp": "bin/heliosdb-codekb-mcp.js"
+  },
+  "files": [
+    "bin/heliosdb-codekb-mcp.js",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "optionalDependencies": {
+    "@heliosdb/codekb-mcp-linux-x64": "0.4.0",
+    "@heliosdb/codekb-mcp-linux-x64-manylinux": "0.4.0",
+    "@heliosdb/codekb-mcp-linux-arm64": "0.4.0",
+    "@heliosdb/codekb-mcp-darwin-arm64": "0.4.0",
+    "@heliosdb/codekb-mcp-darwin-x64": "0.4.0"
+  }
+}

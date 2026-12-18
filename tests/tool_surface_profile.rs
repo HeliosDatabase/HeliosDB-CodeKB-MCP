@@ -61,9 +61,13 @@ struct ServerFixture {
 
 impl ServerFixture {
     /// Spawn `serve --http` with the given profile + strip mode. Pass
-    /// `None` for both to exercise the fresh-install default: compact
-    /// mega-tool mode.
+    /// `None` for both to exercise the fresh-install default: 10 discrete
+    /// orthogonal tools.
     fn spawn(profile: Option<&str>, strip: Option<&str>) -> Self {
+        Self::spawn_extra(profile, strip, &[])
+    }
+
+    fn spawn_extra(profile: Option<&str>, strip: Option<&str>, extra_args: &[&str]) -> Self {
         let td = tempfile::tempdir().expect("tempdir");
         let source = td.path().join("src");
         let kb = td.path().join("kb");
@@ -118,6 +122,9 @@ impl ServerFixture {
         }
         if let Some(s) = strip {
             cmd.args(["--strip-tool-descriptions", s]);
+        }
+        if !extra_args.is_empty() {
+            cmd.args(extra_args);
         }
 
         let child = cmd.spawn().expect("spawn serve");
@@ -179,14 +186,50 @@ impl Drop for ServerFixture {
 }
 
 #[test]
-fn default_profile_collapses_to_mega_tool() {
+fn default_surface_exposes_ten_discrete_tools() {
     let s = ServerFixture::spawn(None, None);
-    let names = s.list_tool_names();
+    let payload = s.list_raw();
+    let tools = payload["result"]["tools"].as_array().expect("tools array");
+    let names: Vec<String> = tools
+        .iter()
+        .map(|t| t["name"].as_str().unwrap().to_string())
+        .collect();
     assert_eq!(
         names,
-        vec!["helios".to_string()],
-        "fresh serve defaults should advertise only the compact mega-tool; got {names:?}"
+        vec![
+            "search_code_hybrid",
+            "search_graph_context",
+            "lookup_file_or_doc",
+            "get_symbol_definition",
+            "find_symbol_references",
+            "get_call_hierarchy",
+            "diff_ast",
+            "index_repository",
+            "refresh_git_changes",
+            "get_kb_status",
+        ],
+        "fresh serve defaults must advertise the 10 orthogonal discrete tools; got {names:?}"
     );
+    for tool in tools {
+        let name = tool["name"].as_str().unwrap();
+        let desc = tool["description"].as_str().unwrap();
+        assert!(!suspicious_text(desc), "{name} failed text audit");
+        assert!(
+            desc.contains("When to use:") && desc.contains("When not to use:"),
+            "{name}"
+        );
+        assert_eq!(
+            tool["inputSchema"]["$schema"],
+            "https://json-schema.org/draft/2020-12/schema"
+        );
+        assert_eq!(tool["inputSchema"]["additionalProperties"], false);
+        assert_eq!(
+            tool["outputSchema"]["$schema"],
+            "https://json-schema.org/draft/2020-12/schema"
+        );
+        assert!(tool["annotations"]["readOnlyHint"].is_boolean());
+        assert_schema_property_docs(&tool["inputSchema"], name);
+    }
 }
 
 #[test]
@@ -497,7 +540,7 @@ fn tools_list_annotations_match_snapshot() {
 
 #[test]
 fn mega_tool_list_is_annotated() {
-    let server = ServerFixture::spawn(None, None);
+    let server = ServerFixture::spawn_extra(None, None, &["--legacy-compact-tool"]);
     let payload = server.list_raw();
     let tools = payload["result"]["tools"].as_array().expect("tools array");
     assert_eq!(tools.len(), 1);

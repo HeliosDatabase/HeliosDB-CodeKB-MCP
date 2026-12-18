@@ -131,6 +131,7 @@ impl TestEnv {
                 source.to_str().unwrap(),
                 "--http",
                 &format!("127.0.0.1:{port}"),
+                "--legacy-compact-tool",
             ])
             .stdin(Stdio::null())
             .stdout(log)

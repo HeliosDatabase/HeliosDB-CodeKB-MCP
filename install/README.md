@@ -4,18 +4,37 @@ These templates register the Helios portfolio KB rooted at
 `/home/app/Helios` through the local HTTP MCP daemon at
 `http://127.0.0.1:8765/`.
 
+## Quick run via npx (zero `postinstall` scripts)
+
+```bash
+npx -y @heliosdb/codekb-mcp serve --source /abs/path/to/repo
+```
+
+`@heliosdb/codekb-mcp` resolves platform `optionalDependencies` without
+running `postinstall` scripts, so `--ignore-scripts` works out of the box.
+
 ## Binary install
 
 ```bash
 install/install.sh
 ```
 
-By default this installs the latest crates.io release. Set
-`HELIOS_CODEKB_VERSION=v0.3.0` or another published tag to pin a GitHub
-release asset when one exists; unsupported platforms install the matching
-crates.io version.
+By default this installs the latest crates.io / GitHub Release (`v0.4.0`). Set
+`HELIOS_CODEKB_VERSION=v0.4.0` to pin a specific tag.
 
-Container images are also available at `ghcr.io/heliosdatabase/heliosdb-codekb-mcp:0.3.0` (`linux/amd64` + `linux/arm64`).
+### Platform & ONNX (`code-embed`) notes
+
+- **Linux x86_64 (`glibc <= 2.28`, e.g. RHEL 8 / AlmaLinux 8 / Oracle Linux 8):**
+  `install/install.sh` and `@heliosdb/codekb-mcp` automatically fall back to the
+  portable `heliosdb-codekb-mcp-linux-x86_64-manylinux_2_28` binary (`max GLIBC <= 2.28`,
+  `-static-libstdc++`), which omits in-process ONNX `code-embed` and uses BM25 + lexical ranking.
+- **macOS Intel (`x86_64-apple-darwin`):** upstream `ort-sys` omits prebuilt ONNX
+  binaries for Intel macOS, so `macos-x86_64` builds use
+  `--no-default-features --features native-binary-docs,wrappers-semantic` (no ONNX
+  `code-embed`). Apple Silicon (`macos-aarch64` / `arm64`) includes full ONNX `code-embed`.
+
+Container images are available at
+`ghcr.io/heliosdatabase/heliosdb-codekb-mcp:0.4.0` (`linux/amd64` + `linux/arm64`).
 
 ## Claude Code
 
@@ -34,10 +53,16 @@ heliosdb-codekb-mcp serve --source /home/app/Helios \
   --http 127.0.0.1:8765 --wrapper-cache-size 128
 ```
 
-The daemon defaults to compact `helios(action, args)` mode and keeps the
-wrapper cache warm across Claude Code and Codex sessions.
+The daemon defaults to the **10 discrete orthogonal tools** (`search_code_hybrid`,
+`search_graph_context`, `lookup_file_or_doc`, `get_symbol_definition`,
+`find_symbol_references`, `get_call_hierarchy`, `diff_ast`,
+`index_repository`, `refresh_git_changes`, `get_kb_status`) with MCP `2026-07-28`
+compliance. Pass `--legacy-compact-tool` (alias `--mega-tool`) if a legacy
+script expects the single `helios(action, args)` dispatcher.
 
-For huge multi-repo portfolio checkouts (`10k+` files), a fast first-pass
-KB can still use `ingest --skip-code-graph --skip-linker`, while `0.3.0`
-(`heliosdb-nano 5.0.0`) delivers ~2.84× faster full code-graph ingest and
-supports `--only-paths` / `--git-changed` incremental refreshes.
+### Honest token-reduction note
+
+For single-file targeted lookups where the exact path is already known, raw
+`Read+Grep` remains competitive. CodeKB MCP provides its strongest gains on
+broad architecture discovery, cross-modal code-to-doc links, call hierarchies,
+and AST diffs.

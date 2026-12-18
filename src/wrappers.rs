@@ -204,6 +204,29 @@ pub fn set_cache_capacity(cap: usize) {
     g.misses = 0;
 }
 
+/// Clear all cached wrapper entries without changing capacity or stats.
+pub(crate) fn clear_cache() {
+    let mut g = match cache().lock() {
+        Ok(g) => g,
+        Err(_) => return,
+    };
+    g.map.clear();
+    g.order.clear();
+}
+
+pub(crate) fn cached_or_run(
+    name: &str,
+    args: &JsonValue,
+    f: impl FnOnce() -> Result<JsonValue, String>,
+) -> Result<JsonValue, String> {
+    if let Some(cached) = cache_get(name, args) {
+        return Ok(cached);
+    }
+    let out = f()?;
+    cache_put(name, args, &out);
+    Ok(out)
+}
+
 fn cache_get(name: &str, args: &JsonValue) -> Option<JsonValue> {
     let mut g = cache().lock().ok()?;
     if g.cap == 0 {
@@ -3852,6 +3875,69 @@ fn symbol_card_handler(db: &EmbeddedDatabase, args: &JsonValue) -> Result<JsonVa
         1200,
         Vec::new(),
     ))
+}
+
+// ---------------------------------------------------------------------------
+// Internal helpers exposed for discrete orthogonal tools
+// ---------------------------------------------------------------------------
+
+pub(crate) fn dispatch_file_lookup(
+    db: &EmbeddedDatabase,
+    args: &JsonValue,
+) -> Result<JsonValue, String> {
+    file_lookup_handler(db, args)
+}
+
+pub(crate) fn dispatch_doc_lookup(
+    db: &EmbeddedDatabase,
+    args: &JsonValue,
+) -> Result<JsonValue, String> {
+    doc_lookup_handler(db, args)
+}
+
+pub(crate) fn dispatch_outline_first(
+    db: &EmbeddedDatabase,
+    args: &JsonValue,
+) -> Result<JsonValue, String> {
+    outline_first_handler(db, args)
+}
+
+pub(crate) fn dispatch_doc_drill(
+    db: &EmbeddedDatabase,
+    args: &JsonValue,
+) -> Result<JsonValue, String> {
+    doc_drill_handler(db, args)
+}
+
+pub(crate) fn dispatch_git_summary(
+    db: &EmbeddedDatabase,
+    args: &JsonValue,
+) -> Result<JsonValue, String> {
+    git_summary_handler(db, args)
+}
+
+#[cfg(feature = "wrappers-semantic")]
+pub(crate) fn dispatch_semantic_filter(
+    db: &EmbeddedDatabase,
+    args: &JsonValue,
+) -> Result<JsonValue, String> {
+    semantic_filter_handler(db, args)
+}
+
+#[allow(dead_code)]
+pub(crate) fn dispatch_symbol_card(
+    db: &EmbeddedDatabase,
+    args: &JsonValue,
+) -> Result<JsonValue, String> {
+    symbol_card_handler(db, args)
+}
+
+pub(crate) fn table_exists_pub(db: &EmbeddedDatabase, table: &str) -> bool {
+    table_exists(db, table)
+}
+
+pub(crate) fn tuple_int_pub(row: &heliosdb_nano::Tuple, idx: usize) -> Option<i64> {
+    tuple_int(row, idx)
 }
 
 // ---------------------------------------------------------------------------

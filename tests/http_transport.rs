@@ -232,3 +232,163 @@ fn startup_banner_appears_in_log_and_clean_shutdown() {
     // didn't fire, `child.wait()` in Drop would block forever —
     // the test runner's per-test timeout would surface it.
 }
+
+#[test]
+fn mcp_2026_07_28_discover_headers_405_and_discrete_tools() {
+    let s = ServerFixture::spawn();
+
+    // 1. Standalone GET /mcp and DELETE /mcp return 405 Method Not Allowed with Allow: POST
+    for method in ["GET", "DELETE"] {
+        let err = ureq::request(method, &s.url("/mcp"))
+            .call()
+            .expect_err("expected 405 on /mcp");
+        let resp = match err {
+            ureq::Error::Status(code, r) => {
+                assert_eq!(code, 405, "{method} /mcp must return 405, got {code}");
+                r
+            }
+            other => panic!("unexpected ureq error for {method} /mcp: {other}"),
+        };
+        assert_eq!(
+            resp.header("Allow"),
+            Some("POST"),
+            "{method} /mcp 405 must include Allow: POST"
+        );
+    }
+
+    // 2. GET /health stays 200 OK
+    let health: serde_json::Value = ureq::get(&s.url("/health"))
+        .call()
+        .expect("GET /health")
+        .into_json()
+        .expect("health json");
+    assert_eq!(health["status"], "ok");
+    assert_eq!(health["nano_version"], "5.3.1");
+
+    // 3. initialize negotiates 2026-07-28 and 2025-11-25
+    let init_26: serde_json::Value = ureq::post(&s.url("/mcp"))
+        .set("MCP-Protocol-Version", "2026-07-28")
+        .set("Mcp-Method", "initialize")
+        .send_json(serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "initialize",
+            "params": { "protocolVersion": "2026-07-28" }
+        }))
+        .expect("initialize 2026-07-28")
+        .into_json()
+        .unwrap();
+    assert_eq!(init_26["result"]["protocolVersion"], "2026-07-28");
+    assert_eq!(init_26["result"]["resultType"], "complete");
+
+    let init_25: serde_json::Value = ureq::post(&s.url("/mcp"))
+        .set("MCP-Protocol-Version", "2025-11-25")
+        .send_json(serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "initialize",
+            "params": { "protocolVersion": "2025-11-25" }
+        }))
+        .expect("initialize 2025-11-25")
+        .into_json()
+        .unwrap();
+    assert_eq!(init_25["result"]["protocolVersion"], "2025-11-25");
+
+    // 4. server/discover returns deterministic 10-tool discovery metadata
+    let disc: serde_json::Value = ureq::post(&s.url("/mcp"))
+        .set("MCP-Protocol-Version", "2026-07-28")
+        .set("Mcp-Method", "server/discover")
+        .send_json(serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 12,
+            "method": "server/discover",
+            "params": { "_meta": { "traceId": "disc-1" } }
+        }))
+        .expect("server/discover")
+        .into_json()
+        .unwrap();
+    assert_eq!(disc["result"]["protocolVersion"], "2026-07-28");
+    assert_eq!(disc["result"]["toolCount"], 10);
+    assert_eq!(disc["result"]["resultType"], "complete");
+    assert_eq!(disc["result"]["cacheScope"], "server");
+    assert_eq!(disc["result"]["_meta"]["traceId"], "disc-1");
+    assert!(disc["result"]["ttlMs"].as_u64().unwrap() > 0);
+
+    // 5. Header-vs-body inconsistency returns HTTP 400 and JSON-RPC -32020
+    let mismatch_err = ureq::post(&s.url("/mcp"))
+        .set("MCP-Protocol-Version", "2026-07-28")
+        .set("Mcp-Method", "tools/call")
+        .set("Mcp-Name", "wrong_tool")
+        .send_json(serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 13,
+            "method": "tools/call",
+            "params": { "name": "get_kb_status", "arguments": {} }
+        }))
+        .expect_err("expected HTTP 400 for Mcp-Name mismatch");
+    let mismatch_body: serde_json::Value = match mismatch_err {
+        ureq::Error::Status(400, r) => r.into_json().expect("400 json"),
+        other => panic!("expected HTTP 400 -32020, got {other}"),
+    };
+    assert_eq!(mismatch_body["error"]["code"], -32020);
+
+    // 6. Discrete tools execute end-to-end, and index_repository enforces path boundary
+    let status_resp: serde_json::Value = ureq::post(&s.url("/mcp"))
+        .set("MCP-Protocol-Version", "2026-07-28")
+        .set("Mcp-Method", "tools/call")
+        .set("Mcp-Name", "get_kb_status")
+        .send_json(serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 14,
+            "method": "tools/call",
+            "params": { "name": "get_kb_status", "arguments": {} }
+        }))
+        .expect("get_kb_status")
+        .into_json()
+        .unwrap();
+    assert_eq!(status_resp["result"]["isError"], false);
+    assert_eq!(status_resp["result"]["resultType"], "complete");
+    assert_eq!(status_resp["result"]["cacheScope"], "workspace");
+    assert_eq!(
+        status_resp["result"]["structuredContent"]["nano_version"],
+        "5.3.1"
+    );
+
+    let escape_resp: serde_json::Value = ureq::post(&s.url("/mcp"))
+        .send_json(serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 15,
+            "method": "tools/call",
+            "params": {
+                "name": "index_repository",
+                "arguments": { "path": "../outside_workspace" }
+            }
+        }))
+        .expect("index_repository boundary check")
+        .into_json()
+        .unwrap();
+    assert_eq!(escape_resp["result"]["isError"], true);
+    assert!(escape_resp["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("path boundary violation"));
+    assert_eq!(escape_resp["result"]["ttlMs"], 0);
+    assert_eq!(escape_resp["result"]["cacheScope"], "none");
+
+    // 7. lookup_file_or_doc + get_symbol_definition work on indexed fixture
+    let lookup_resp: serde_json::Value = ureq::post(&s.url("/mcp"))
+        .send_json(serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 16,
+            "method": "tools/call",
+            "params": {
+                "name": "lookup_file_or_doc",
+                "arguments": { "path": "a.rs", "include_content": true }
+            }
+        }))
+        .expect("lookup_file_or_doc")
+        .into_json()
+        .unwrap();
+    assert_eq!(lookup_resp["result"]["isError"], false);
+    assert_eq!(lookup_resp["result"]["structuredContent"]["count"], 1);
+}

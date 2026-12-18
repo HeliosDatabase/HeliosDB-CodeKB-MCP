@@ -1,0 +1,20 @@
+{
+  "name": "@heliosdb/codekb-mcp-darwin-arm64",
+  "version": "0.4.0",
+  "description": "Prebuilt heliosdb-codekb-mcp binary for macOS Apple Silicon arm64 (full ONNX code-embed).",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/HeliosDatabase/HeliosDB-CodeKB-MCP.git"
+  },
+  "os": [
+    "darwin"
+  ],
+  "cpu": [
+    "arm64"
+  ],
+  "preferUnplugged": true,
+  "files": [
+    "bin/"
+  ]
+}

@@ -100,13 +100,20 @@ if [ "$installed" -eq 0 ]; then
     echo "error: prebuilt install failed and cargo is not available on PATH" >&2
     exit 1
   }
+  cargo_feature_args=""
+  if [ "$os:$arch" = "Darwin:x86_64" ]; then
+    echo "note: macOS x86_64 omits in-process ONNX code-embed (ort-sys lacks x86_64-apple-darwin prebuilts); building with --no-default-features --features native-binary-docs,wrappers-semantic" >&2
+    cargo_feature_args="--no-default-features --features native-binary-docs,wrappers-semantic"
+  fi
   if [ -n "$VERSION" ]; then
     crate_version="${VERSION#v}"
     echo "installing heliosdb-codekb-mcp $crate_version from crates.io"
-    cargo install heliosdb-codekb-mcp --locked --version "$crate_version" --root "$PREFIX"
+    # shellcheck disable=SC2086
+    cargo install heliosdb-codekb-mcp --locked --version "$crate_version" $cargo_feature_args --root "$PREFIX"
   else
     echo "installing latest heliosdb-codekb-mcp from crates.io"
-    cargo install heliosdb-codekb-mcp --locked --root "$PREFIX"
+    # shellcheck disable=SC2086
+    cargo install heliosdb-codekb-mcp --locked $cargo_feature_args --root "$PREFIX"
   fi
 fi
 

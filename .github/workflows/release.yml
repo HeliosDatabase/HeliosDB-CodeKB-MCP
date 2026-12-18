@@ -33,6 +33,11 @@ on:
         required: false
         default: true
         type: boolean
+      publish_npm:
+        description: 'Publish @heliosdb/codekb-mcp npm wrapper and platform binary packages'
+        required: false
+        default: false
+        type: boolean
       latest:
         description: 'Also move :latest (auto = only if this is the newest non-prerelease release)'
         required: false
@@ -324,6 +329,26 @@ jobs:
           chmod +x "release/${{ matrix.artifact }}"
           "./release/${{ matrix.artifact }}" --version
 
+      - name: Verify Linux GLIBC symbol floor (readelf -V)
+        if: runner.os == 'Linux' && (github.event_name == 'push' || inputs.target_filter == '' || inputs.target_filter == matrix.target)
+        run: |
+          set -euo pipefail
+          bin="release/${{ matrix.artifact }}"
+          versions="$(readelf -V "$bin" | grep -oE 'GLIBC_[0-9]+\.[0-9]+(\.[0-9]+)?' | sed 's/^GLIBC_//' | sort -Vu || true)"
+          max_glibc="$(echo "$versions" | tail -n 1 || true)"
+          echo "Detected GLIBC versions for ${{ matrix.artifact }} (max=${max_glibc:-none}):"
+          echo "$versions"
+          if [ "${{ matrix.manylinux }}" = "true" ]; then
+            if [ -n "$max_glibc" ]; then
+              highest="$(printf '%s\n%s\n' "2.28" "$max_glibc" | sort -V | tail -n 1)"
+              if [ "$highest" != "2.28" ]; then
+                echo "::error::manylinux artifact ${{ matrix.artifact }} requires GLIBC_${max_glibc} > 2.28" >&2
+                exit 1
+              fi
+            fi
+            echo "Verified ${{ matrix.artifact }} max GLIBC <= 2.28"
+          fi
+
       - name: Compute sha256
         if: github.event_name == 'push' || inputs.target_filter == '' || inputs.target_filter == matrix.target
         working-directory: release
@@ -522,4 +547,129 @@ jobs:
           curl -fsS -X POST http://127.0.0.1:18765/mcp \
             -H 'Content-Type: application/json' \
             -d '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}' \
-            | grep -Fq '"tools"'
+            | grep -Fq '"search_code_hybrid"'
+          curl -fsS -X POST http://127.0.0.1:18765/mcp \
+            -H 'Content-Type: application/json' \
+            -d '{"jsonrpc":"2.0","id":2,"method":"server/discover","params":{}}' \
+            | grep -Fq '"2026-07-28"'
+          status_405="$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18765/mcp)"
+          test "$status_405" = "405"
+
+
+  publish-npm:
+    name: npm publish (@heliosdb/codekb-mcp)
+    needs: [create-release, attach-binaries]
+    if: >-
+      ${{ !cancelled() && needs.create-release.result == 'success'
+          && needs.attach-binaries.result == 'success'
+          && (github.event_name == 'push' || inputs.publish_npm) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      RELEASE_TAG: ${{ needs.create-release.outputs.tag }}
+      VERSION: ${{ needs.create-release.outputs.version }}
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ env.RELEASE_TAG }}
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          registry-url: "https://registry.npmjs.org"
+
+      - name: Download release binaries
+        run: |
+          mkdir -p dist
+          gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --dir dist \
+            --pattern "heliosdb-codekb-mcp-*" --pattern SHA256SUMS --clobber
+          (cd dist && sha256sum -c SHA256SUMS)
+
+      - name: Populate npm platform binaries and verify zero postinstall scripts
+        run: |
+          set -euo pipefail
+          python3 -c 'import textwrap; exec(textwrap.dedent("""
+          import json, os
+          from pathlib import Path
+
+          ver = os.environ["VERSION"]
+          pkg = json.loads(Path("npm/package.json").read_text())
+          assert "postinstall" not in pkg.get("scripts", {}), "postinstall prohibited in npm/package.json"
+          pkg_ver = pkg["version"]
+          assert pkg_ver == ver, f"npm/package.json version {pkg_ver} != {ver}"
+          for p in Path("npm/platforms").glob("*/package.json"):
+              sub = json.loads(p.read_text())
+              assert "postinstall" not in sub.get("scripts", {}), f"postinstall prohibited in {p}"
+              sub_ver = sub["version"]
+              assert sub_ver == ver, f"{p} version {sub_ver} != {ver}"
+          """))'
+          declare -A MAP=(
+            ["heliosdb-codekb-mcp-linux-x86_64"]="linux-x64"
+            ["heliosdb-codekb-mcp-linux-x86_64-manylinux_2_28"]="linux-x64-manylinux"
+            ["heliosdb-codekb-mcp-linux-aarch64"]="linux-arm64"
+            ["heliosdb-codekb-mcp-macos-aarch64"]="darwin-arm64"
+            ["heliosdb-codekb-mcp-macos-x86_64"]="darwin-x64"
+          )
+          for asset in "${!MAP[@]}"; do
+            dir="npm/platforms/${MAP[$asset]}/bin"
+            mkdir -p "$dir"
+            install -m 0755 "dist/${asset}" "${dir}/heliosdb-codekb-mcp"
+          done
+          node --check npm/bin/heliosdb-codekb-mcp.js
+          HELIOSDB_CODEKB_BIN="$PWD/dist/heliosdb-codekb-mcp-linux-x86_64" \
+            node npm/bin/heliosdb-codekb-mcp.js --version | grep -F "$VERSION"
+
+      - name: Dry-run npm pack
+        run: |
+          set -euo pipefail
+          for dir in npm/platforms/* npm; do
+            (cd "$dir" && npm pack --dry-run)
+          done
+
+      - name: Publish npm packages
+        if: env.NODE_AUTH_TOKEN != ''
+        run: |
+          set -euo pipefail
+          for dir in npm/platforms/* npm; do
+            (cd "$dir" && npm publish --access public)
+          done
+
+      - name: npm publish skipped notice
+        if: env.NODE_AUTH_TOKEN == ''
+        run: |
+          echo "::notice title=npm publish skipped::NPM_TOKEN repo secret is not configured."
+
+  publish-mcp-registry:
+    name: Publish to Official MCP Registry
+    needs: [create-release, publish-npm]
+    if: ${{ !cancelled() && needs.create-release.result == 'success' && github.event_name == 'push' }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      RELEASE_TAG: ${{ needs.create-release.outputs.tag }}
+      VERSION: ${{ needs.create-release.outputs.version }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ env.RELEASE_TAG }}
+
+      - name: Verify server.json version matches release tag
+        run: |
+          python3 -c 'import json, os; d=json.load(open("server.json")); v=d["version"]; e=os.environ["VERSION"]; assert v==e, f"{v} != {e}"'
+
+      - name: Install & validate mcp-publisher
+        run: |
+          curl -fsSL "https://github.com/modelcontextprotocol/registry/releases/download/v1.8.34/mcp-publisher_linux_amd64.tar.gz" \
+            -o mcp-publisher.tar.gz
+          tar -xzf mcp-publisher.tar.gz mcp-publisher
+          chmod +x mcp-publisher
+          ./mcp-publisher validate
+
+      - name: Authenticate & publish server.json
+        run: |
+          ./mcp-publisher login github-oidc
+          ./mcp-publisher publish

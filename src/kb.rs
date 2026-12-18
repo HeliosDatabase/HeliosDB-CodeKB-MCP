@@ -260,6 +260,138 @@ pub fn list_branch_names(db: &EmbeddedDatabase) -> Vec<String> {
     names
 }
 
+#[allow(dead_code)]
+pub fn auto_detect_git_diff_base<'a>(source_root: &Path, candidate: &'a str) -> Option<&'a str> {
+    let head = Command::new("git")
+        .arg("-C")
+        .arg(source_root)
+        .args(["rev-parse", "--abbrev-ref", "HEAD"])
+        .output()
+        .ok()?;
+    if head.status.success() {
+        let head_name = String::from_utf8_lossy(&head.stdout).trim().to_string();
+        if head_name == candidate {
+            return None;
+        }
+    }
+    let verify = Command::new("git")
+        .arg("-C")
+        .arg(source_root)
+        .args([
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            &format!("{candidate}^{{commit}}"),
+        ])
+        .output()
+        .ok()?;
+    verify.status.success().then_some(candidate)
+}
+
+/// Collect modified, staged, untracked, and optional `git diff <base>...HEAD`
+/// paths relative to `source_root`. Includes both old and new paths for
+/// renames/copies so deletions and moves are reflected cleanly in the KB.
+#[allow(dead_code)]
+pub fn collect_git_changed_paths(
+    source_root: &Path,
+    git_base: Option<&str>,
+    include_working_tree: bool,
+) -> Result<Vec<String>> {
+    let toplevel_out = Command::new("git")
+        .arg("-C")
+        .arg(source_root)
+        .args(["rev-parse", "--show-toplevel"])
+        .output()
+        .with_context(|| format!("invoke git rev-parse in {}", source_root.display()))?;
+    if !toplevel_out.status.success() {
+        bail!(
+            "`--git-changed` / `--git-base` requires a git repository at `{}`: {}",
+            source_root.display(),
+            String::from_utf8_lossy(&toplevel_out.stderr).trim()
+        );
+    }
+    let toplevel_str = String::from_utf8_lossy(&toplevel_out.stdout)
+        .trim()
+        .to_string();
+    let toplevel = PathBuf::from(&toplevel_str)
+        .canonicalize()
+        .unwrap_or_else(|_| PathBuf::from(toplevel_str));
+
+    let mut seen = std::collections::HashSet::new();
+    let mut paths = Vec::new();
+    let mut push_repo_rel = |p: &str| {
+        if p.is_empty() {
+            return;
+        }
+        let abs = toplevel.join(p);
+        if let Ok(rel) = abs.strip_prefix(source_root) {
+            let s = rel.to_string_lossy().replace('\\', "/");
+            if !s.is_empty() && seen.insert(s.clone()) {
+                paths.push(s);
+            }
+        }
+    };
+
+    if let Some(base_ref) = git_base {
+        let diff_out = Command::new("git")
+            .arg("-C")
+            .arg(source_root)
+            .args([
+                "diff",
+                "-z",
+                "--no-renames",
+                "--name-only",
+                &format!("{base_ref}...HEAD"),
+            ])
+            .output()
+            .with_context(|| format!("invoke git diff against `{base_ref}`"))?;
+        if !diff_out.status.success() {
+            bail!(
+                "`git diff {base_ref}...HEAD` failed in `{}`: {}",
+                source_root.display(),
+                String::from_utf8_lossy(&diff_out.stderr).trim()
+            );
+        }
+        for raw in diff_out.stdout.split(|&b| b == 0) {
+            if !raw.is_empty() {
+                push_repo_rel(&String::from_utf8_lossy(raw));
+            }
+        }
+    }
+
+    if include_working_tree {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(source_root)
+            .args(["status", "--porcelain", "-z", "-uall"])
+            .output()
+            .with_context(|| format!("invoke git status in {}", source_root.display()))?;
+        if !out.status.success() {
+            bail!(
+                "`git status --porcelain` failed in `{}`: {}",
+                source_root.display(),
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+
+        let mut entries = out.stdout.split(|&b| b == 0).peekable();
+        while let Some(raw) = entries.next() {
+            if raw.len() < 4 {
+                continue;
+            }
+            let x = raw[0];
+            let y = raw[1];
+            push_repo_rel(&String::from_utf8_lossy(&raw[3..]));
+            if matches!(x, b'R' | b'C') || matches!(y, b'R' | b'C') {
+                if let Some(orig) = entries.next() {
+                    push_repo_rel(&String::from_utf8_lossy(orig));
+                }
+            }
+        }
+    }
+    Ok(paths)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

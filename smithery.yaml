@@ -1,0 +1,39 @@
+# Smithery MCP server manifest for HeliosDB-CodeKB-MCP.
+# See https://smithery.ai/docs/config
+
+startCommand:
+  type: stdio
+  configSchema:
+    type: object
+    properties:
+      source:
+        type: string
+        default: "."
+        description: Absolute or workspace-relative path to the indexed repository root.
+      legacyCompactTool:
+        type: boolean
+        default: false
+        description: Enable legacy single helios(action, args) dispatcher instead of the 10 discrete tools.
+      maxToolResultBytes:
+        type: integer
+        minimum: 0
+        default: 0
+        description: Optional byte cap for string fields inside tools/call responses (0 disables).
+  commandFunction: |-
+    (config) => {
+      const args = ["-y", "@heliosdb/codekb-mcp", "serve", "--source", config.source || "."];
+      if (config.legacyCompactTool) {
+        args.push("--legacy-compact-tool");
+      }
+      if (typeof config.maxToolResultBytes === "number" && config.maxToolResultBytes > 0) {
+        args.push("--max-tool-result-bytes", String(config.maxToolResultBytes));
+      }
+      return {
+        command: "npx",
+        args,
+      };
+    }
+  exampleConfig:
+    source: "."
+    legacyCompactTool: false
+    maxToolResultBytes: 0

@@ -1,0 +1,50 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.HeliosDatabase/heliosdb-codekb-mcp",
+  "title": "HeliosDB CodeKB MCP",
+  "description": "Local code and docs KB MCP server powered by HeliosDB-Nano (hybrid search, GraphRAG, AST/LSP).",
+  "websiteUrl": "https://github.com/HeliosDatabase/HeliosDB-CodeKB-MCP",
+  "icons": [
+    {
+      "src": "https://www.heliosdb.com/favicon.png",
+      "mimeType": "image/png",
+      "sizes": [
+        "843x843"
+      ]
+    }
+  ],
+  "repository": {
+    "url": "https://github.com/HeliosDatabase/HeliosDB-CodeKB-MCP",
+    "source": "github"
+  },
+  "version": "0.4.0",
+  "packages": [
+    {
+      "registryType": "npm",
+      "identifier": "@heliosdb/codekb-mcp",
+      "version": "0.4.0",
+      "runtimeHint": "npx",
+      "transport": {
+        "type": "stdio"
+      },
+      "packageArguments": [
+        {
+          "type": "positional",
+          "value": "serve"
+        },
+        {
+          "type": "named",
+          "name": "--source",
+          "value": "."
+        }
+      ]
+    },
+    {
+      "registryType": "oci",
+      "identifier": "ghcr.io/heliosdatabase/heliosdb-codekb-mcp:0.4.0",
+      "transport": {
+        "type": "stdio"
+      }
+    }
+  ]
+}
