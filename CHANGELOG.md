@@ -4,6 +4,17 @@ Format roughly follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 versions track [Semantic Versioning](https://semver.org/spec/v2.0.0.html) on the
 plugin's CLI + MCP-tool contract, NOT on the embedded engine version.
 
+## [0.4.1] — 2026-12-23
+
+### Added
+- **MCP `2026-07-28` & Glama Grade A discrete 10-tool default surface:** Advertises 10 orthogonal `verb_noun` tools by default (`search_code_hybrid`, `search_graph_context`, `lookup_file_or_doc`, `get_symbol_definition`, `find_symbol_references`, `get_call_hierarchy`, `diff_ast`, `index_repository`, `refresh_git_changes`, `get_kb_status`) with strict JSON Schema 2020-12 `inputSchema`/`outputSchema`, MCP annotations, `server/discover`, `resultType`/`ttlMs`/`cacheScope`, `MCP-Protocol-Version`/`Mcp-Method`/`Mcp-Name` header validation (`-32020`), and `GET`/`DELETE /mcp` `405` (`Allow: POST`) enforcement. Pass `--legacy-compact-tool` (`--mega-tool`) to preserve the single `helios(action, args)` dispatcher.
+- **Surface-aware MCP `instructions`:** Both `initialize` and `server/discover` now emit concise `instructions` tailored to the active tool surface (`discrete`, `--legacy-compact-tool`, or `--profile`), surfacing `content_mode`, `line_range`, `max_chunks_per_doc`, `REFERENCES_ARTIFACT`/`DOC_LINKS_TO`, CoW `branch` args, and CLI helpers (`emit-agents-md`, `drift`, `doctor --hygiene`).
+- **Packaging, guides & benchmarks:** Zero-script `@heliosdb/codekb-mcp` npm wrapper + 5 platform packages, `server.json` (Official MCP Registry), `smithery.yaml`, 5 feature guides under [`docs/guides/`](./docs/guides/), [`BENCHMARK_V040_REPORT.md`](./BENCHMARK_V040_REPORT.md), and refreshed `README.md` / `ROADMAP.md` / plugin commands & skills.
+
+### Fixed
+- **`lookup_file_or_doc` `content_mode` parity:** Passing `content_mode: "frontmatter"` or `"metadata_only"` now sets `include_content: false` (normalizing `metadata_only` → `none`) so metadata checks never dump full file bodies; `search_graph_context` schema hints now list `Artifact`, `REFERENCES_ARTIFACT`, and `DOC_LINKS_TO`.
+- **`emit-agents-md` atlas block:** Updated `render_agents_md_block` to list both the default 10 discrete tools and valid `helios(action="ask", args={"question":"..."})` syntax plus CLI maintenance commands.
+
 ## [0.4.0] — 2026-12-17
 
 ### Added

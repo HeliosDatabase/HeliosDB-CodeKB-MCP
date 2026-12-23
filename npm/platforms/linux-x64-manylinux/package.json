@@ -1,6 +1,6 @@
 {
   "name": "@heliosdb/codekb-mcp-linux-x64-manylinux",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "description": "Prebuilt heliosdb-codekb-mcp binary for Linux x86_64 portable manylinux_2_28 (glibc <= 2.28, without ONNX code-embed).",
   "license": "Apache-2.0",
   "repository": {

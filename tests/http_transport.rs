@@ -280,6 +280,9 @@ fn mcp_2026_07_28_discover_headers_405_and_discrete_tools() {
         .unwrap();
     assert_eq!(init_26["result"]["protocolVersion"], "2026-07-28");
     assert_eq!(init_26["result"]["resultType"], "complete");
+    assert!(init_26["result"]["instructions"]
+        .as_str()
+        .is_some_and(|s| s.contains("lookup_file_or_doc") && s.contains("frontmatter")));
 
     let init_25: serde_json::Value = ureq::post(&s.url("/mcp"))
         .set("MCP-Protocol-Version", "2025-11-25")
@@ -309,6 +312,9 @@ fn mcp_2026_07_28_discover_headers_405_and_discrete_tools() {
         .unwrap();
     assert_eq!(disc["result"]["protocolVersion"], "2026-07-28");
     assert_eq!(disc["result"]["toolCount"], 10);
+    assert!(disc["result"]["instructions"]
+        .as_str()
+        .is_some_and(|s| s.contains("lookup_file_or_doc") && s.contains("search_graph_context")));
     assert_eq!(disc["result"]["resultType"], "complete");
     assert_eq!(disc["result"]["cacheScope"], "server");
     assert_eq!(disc["result"]["_meta"]["traceId"], "disc-1");

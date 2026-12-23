@@ -1841,7 +1841,9 @@ pub fn render_agents_md_block(atlas: &serde_json::Value, kb_label: &str) -> Stri
         counts["resolved_artifacts"].as_u64().unwrap_or(0),
         counts["code_symbols"].as_u64().unwrap_or(0),
     ));
-    out.push_str("- Query tools: `helios(action=\"ask\", query=...)`, `helios(action=\"atlas\")`, `helios(action=\"doc_lookup\", path=..., content_mode=\"frontmatter\"|\"excerpt\")`, `helios(action=\"doc_drift\")`\n\n");
+    out.push_str("- Default 10 discrete MCP tools: `lookup_file_or_doc` (`content_mode=\"frontmatter\"|\"excerpt\"|\"metadata_only\"|\"full\"`, `line_range`), `search_graph_context` (`max_chunks_per_doc`, `edge_kinds`: `MENTIONS`, `REFERENCES_ARTIFACT`, `DOC_LINKS_TO`, `CALLS`, `PART_OF`), `search_code_hybrid`, `diff_ast` (`branch_a`/`branch_b`), `get_kb_status`\n");
+    out.push_str("- Legacy compact / standard wrapper tools: `helios(action=\"ask\", args={\"question\":\"...\"})`, `helios(action=\"atlas\")`, `helios(action=\"doc_lookup\", args={\"path\":\"...\",\"content_mode\":\"frontmatter\"|\"excerpt\"})`, `helios(action=\"doc_drift\")`\n");
+    out.push_str("- CLI maintenance: `ingest --branch auto --git-changed`, `drift --fail-on-drift`, `doctor --hygiene`\n\n");
 
     if let Some(docs) = atlas["top_doc_hubs"].as_array() {
         if !docs.is_empty() {

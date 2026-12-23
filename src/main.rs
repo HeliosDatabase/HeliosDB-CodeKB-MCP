@@ -1232,6 +1232,16 @@ fn stamp_mcp_2026_metadata(
     serde_json::to_string(&parsed).unwrap_or_else(|_| json.to_string())
 }
 
+fn server_instructions(cfg: &GatewayCfg) -> &'static str {
+    if cfg.mega_tool {
+        "HeliosDB CodeKB MCP server (legacy compact tool surface). Call `helios(action, args)` for indexed code+docs retrieval and analysis. Key actions: `ask` (hybrid router with `max_chunks_per_doc`), `atlas` (PageRank hubs and artifacts), `doc_lookup` (`content_mode`: `none`|`frontmatter`|`excerpt`|`full`, `line_range`, inherited YAML `doc_meta`), `doc_drift` (stale docs referencing changed code/scripts), `symbol_card`, `semantic_filter`, `git_summary` (`branch_a`/`branch_b` or commits), `branch_list`, `branch_diff`, and `list_actions` for full schemas."
+    } else if cfg.profile == mcp_trim::Profile::Discrete {
+        "HeliosDB CodeKB MCP server (default 10 discrete tools, MCP 2026-07-28). `lookup_file_or_doc` supports `content_mode` (`frontmatter`|`excerpt`|`metadata_only`|`full`) and `line_range` with inherited YAML frontmatter `doc_meta`. `search_graph_context` supports `max_chunks_per_doc` and cross-modal edges (`MENTIONS`, `REFERENCES_ARTIFACT`, `DOC_LINKS_TO`, `CALLS`, `PART_OF`). Read, diff, and refresh tools accept `branch` for zero-copy Git worktree CoW branches. `diff_ast` compares `branch_a`/`branch_b` or `commit_a`/`commit_b`; `get_kb_status` reports indexed counts and branches. For `helios_ask`, `helios_atlas`, and `helios_doc_drift`, start with `--legacy-compact-tool` or `--profile standard`. CLI helpers: `emit-agents-md`, `drift`, and `doctor --hygiene`."
+    } else {
+        "HeliosDB CodeKB MCP server (profile tool surface). Key wrappers: `helios_ask` (hybrid NL router with `max_chunks_per_doc`), `helios_atlas` (PageRank hubs and shared artifacts), `helios_doc_lookup` (`content_mode`: `none`|`frontmatter`|`excerpt`|`full`, `line_range`, inherited YAML `doc_meta`), `helios_doc_drift` (stale docs referencing changed code/scripts), `helios_symbol_card`, and `helios_git_summary`. Read and diff tools accept `branch` for zero-copy Git worktree CoW branches."
+    }
+}
+
 fn server_discover_response(
     db: &heliosdb_nano::EmbeddedDatabase,
     req: &heliosdb_nano::mcp::rpc::RpcRequest,
@@ -1267,6 +1277,7 @@ fn server_discover_response(
                 "discovery": { "stateless": true, "deterministic": true }
             },
             "toolSurface": cfg.surface_label(),
+            "instructions": server_instructions(cfg),
             "tools": tools,
             "toolCount": tool_count,
             "stateless": true,
@@ -1372,6 +1383,10 @@ fn dispatch_rpc_with_gateway(
             result.insert(
                 "protocolVersion".to_string(),
                 serde_json::Value::String(negotiated.to_string()),
+            );
+            result.insert(
+                "instructions".to_string(),
+                serde_json::Value::String(server_instructions(cfg).to_string()),
             );
         }
         serde_json::to_string(&parsed).unwrap_or_default()

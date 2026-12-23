@@ -19,7 +19,20 @@ It is strongest on monorepos and portfolio-scale work where the agent
 would otherwise repeatedly rediscover the same architecture, docs, and
 file map.
 
-**Current release (`0.4.0` / HeliosDB-Nano 5.3.1):** Builds on the `0.3.0` / `HeliosDB-Nano 5.x` engine foundation with **prose & mixed-corpus parity** (`helios_ask` v2 hybrid BM25 + dense vector `DocChunk` RRF fusion with `max_chunks_per_doc` diversity and a hard 24 KiB card byte budget), **inherited YAML frontmatter** (`doc_meta` on every chunk + bounded `content_mode` / `line_range` lookups), **breadcrumb chunking + operational `Artifact` / `DOC_LINKS_TO` fan-out**, **unified PageRank KB `atlas` + `emit-agents-md`**, **stale-doc `doc_drift` detection**, **multilingual ONNX presets** (`--embed-model multilingual-e5-small`), **native `.sh`/`.bash`/`.zsh` AST indexing**, and **zero-copy Git worktree CoW branch views** (`--branch auto --git-changed`, branch-scoped MCP queries, and cross-branch `ast_diff` / `git_summary`) ([upgrade benchmark report](./NANO_V5_UPGRADE_BENCHMARK_REPORT.md), [changelog](./CHANGELOG.md)).
+**Current release (`0.4.1` / HeliosDB-Nano 5.3.1):** Builds on the `0.4.0` / `HeliosDB-Nano 5.3.1` engine foundation with **prose & mixed-corpus parity** (`helios_ask` v2 hybrid BM25 + dense vector `DocChunk` RRF fusion with `max_chunks_per_doc` diversity and a hard 24 KiB card byte budget), **inherited YAML frontmatter** (`doc_meta` on every chunk + bounded `content_mode` / `line_range` lookups), **breadcrumb chunking + operational `Artifact` / `DOC_LINKS_TO` fan-out**, **unified PageRank KB `atlas` + `emit-agents-md`**, **stale-doc `doc_drift` detection**, **multilingual ONNX presets** (`--embed-model multilingual-e5-small`), **native `.sh`/`.bash`/`.zsh` AST indexing**, **zero-copy Git worktree CoW branch views** (`--branch auto --git-changed`, branch-scoped MCP queries, and cross-branch `diff_ast` / `git_summary`), and **surface-aware MCP `2026-07-28` `instructions`** on `initialize` and `server/discover` ([`v0.4.0` benchmark report](./BENCHMARK_V040_REPORT.md), [changelog](./CHANGELOG.md)).
+
+## Feature Guides & Benchmarks
+
+Start here to configure and get the most out of `v0.4.0`:
+
+| Guide | What it covers |
+| --- | --- |
+| [**Prose & Runbook KBs**](./docs/guides/prose-and-runbook-kbs.md) | Non-Git `.gitignore`, `.heliosignore`, `>64 KiB` data-blob guard, inherited YAML `doc_meta`, bounded `content_mode`/`line_range`, breadcrumbs, `--embed-model multilingual-e5-small`, `doctor --hygiene` |
+| [**KB Atlas, Artifacts & `AGENTS.md`**](./docs/guides/atlas-artifacts-and-agents-md.md) | Operational `Artifact` extraction, `REFERENCES_ARTIFACT` & `DOC_LINKS_TO` edges, 1-call reverse fan-out, unified PageRank `atlas`, idempotent `emit-agents-md` |
+| [**Stale-Doc Drift & CI Gating**](./docs/guides/doc-drift-and-ci.md) | `--mode hybrid` Code ↔ Runbook binding, native `.sh`/`.bash`/`.zsh` AST, `drift --json --fail-on-drift` CI snippet, `doc_drift` MCP action |
+| [**Zero-Copy Git Worktree Branches**](./docs/guides/git-worktree-branches.md) | `ingest --branch auto --git-changed`, automatic `git-common-dir` KB resolution, branch-scoped MCP queries, zero-checkout cross-branch `diff_ast` |
+| [**Agent Integration & Tool Surfaces**](./docs/guides/agent-integration-and-surfaces.md) | `discrete` (10 tools) vs `--legacy-compact-tool` vs `--profile`, `initialize.instructions`, Claude Code / Codex / `npx` configs, `--max-tool-result-bytes 3072`, starter `AGENTS.md` |
+| [**`v0.4.0` Benchmark Report**](./BENCHMARK_V040_REPORT.md) | End-to-end `v0.4.0` vs `v0.3.0` results on `self` & `Lite`, worktree CoW timings, live PQ-HNSW + `cap=3072` (`-59.5%` wire), and `6/6` Prose/Runbook recall audit |
 
 **Benchmark context:** v0.2.1 headline (qwen3-coder:30b on
 `/home/gpc/HDB/Full`): **−37.2 % model tokens vs no-MCP across 15 dev
@@ -52,7 +65,11 @@ also reduces tokens; both directions point the same way.
 | **PageRank-ranked file index** | `helios_repo_summary` orders files by the symbol-graph PageRank, so the agent investigates the load-bearing implementation files before tests or examples. Without this, "describe the architecture" agents reliably waste 5–10 turns walking peripheral code. |
 | **Typed AST diff for "what changed"** | `helios_ast_diff` / `helios_git_summary` return structured `{added,removed,moved,signature_changed}` rows, not raw line diffs. The model parses 200 bytes of structured rows instead of pages of `+/-` lines, with the same information density. |
 | **Bounded-by-design responses** | Wrappers cap result counts (`max_callers=5`, `max_chunks=10`, `fields=[…]` projection). The model never gets a half-truncated response with `…[truncated]` and has to guess what came next — every response is complete relative to its declared bounds. |
-| **Discrete orthogonal tool surface (default)** | Default `tools/list` exposes 10 orthogonal `verb_noun` tools (`search_code_hybrid`, `search_graph_context`, `lookup_file_or_doc`, `get_symbol_definition`, `find_symbol_references`, `get_call_hierarchy`, `diff_ast`, `index_repository`, `refresh_git_changes`, `get_kb_status`) with strict JSON Schema 2020-12 input/output schemas and MCP annotations. Pass `--legacy-compact-tool` (`--mega-tool`) for the legacy `helios(action, args)` single-tool dispatcher. |
+| **Inherited YAML frontmatter & bounded lookup** | Leading YAML frontmatter is stripped from chunk vectors and attached as `doc_meta` on every chunk hit. `lookup_file_or_doc` / `doc_lookup` support `content_mode` (`frontmatter` \| `excerpt` \| `metadata_only` \| `full`) and `line_range`, so metadata checks cost ~0.8–1.4 KB instead of full-file reads. |
+| **Operational `Artifact` fan-out & KB `atlas`** | Markdown ingestion extracts playbooks/scripts/CLI flags as `Artifact` nodes (`REFERENCES_ARTIFACT`, `DOC_LINKS_TO`) and materializes a unified PageRank KB `atlas` (`emit-agents-md` exports an idempotent `AGENTS.md` routing block for turn-1 orientation). |
+| **Stale-doc `doc_drift` detection** | Intersects runbook `updated_at` timestamps with `REFERENCES_ARTIFACT` / `MENTIONS` edges pointing to modified scripts or source files (including `.sh`/`.bash`/`.zsh` via `tree-sitter-bash`). |
+| **Zero-copy Git worktree CoW branches** | Layers parallel `git worktree` deltas onto HeliosDB-Nano `5.3.1` copy-on-write branches (`+0 B` extra KB disk in our benchmark clone) with branch-scoped MCP queries and `9.6 ms` cross-branch `diff_ast`. |
+| **Surface-aware MCP `2026-07-28` discovery** | Both `initialize` and `server/discover` automatically emit surface-specific `instructions` so newly connected agents discover `content_mode`, `max_chunks_per_doc`, `branch`, and CLI helpers immediately. Default `tools/list` exposes 10 orthogonal `verb_noun` tools; pass `--legacy-compact-tool` for the single `helios(action, args)` dispatcher (`1.38 KB` `tools/list`). |
 
 ## When the plugin earns its keep
 
@@ -69,9 +86,9 @@ also reduces tokens; both directions point the same way.
 
 - **Single-file targeted lookups are competitive (and sometimes cheaper) via raw `Read+Grep` when the agent already knows the exact file and only needs a short span.** CodeKB MCP pays off on cross-file discovery, dependency traversal (`search_graph_context`, `get_call_hierarchy`), cross-modal code-to-doc links, and AST diffs (`diff_ast`).
 - **Symbol-card population is content-hash-gated.** If `helios_symbol_card` returns `{"status": "not_found"}`, re-run `ingest` to backfill the cards. The Full benchmark report has a "Recommended Next Work" section calling out the cases where card coverage matters most.
-- **Cold-start cost is much lower in `0.3.0`, though persistent HTTP still wins.** Launching a `serve` subprocess per turn adds startup latency, whereas a warm HTTP daemon cuts steady-state wrapper queries to `~0.4 ms` p50 with `wrapper_cache` (`455 ms` server startup on the 1,151-file `Lite` corpus vs `2.02–4.37 s` in `0.2.7`).
-- **Nano 5.0.0 significantly improves full-portfolio ingest, with incremental escape hatches for day-2 updates.** Moving from Nano `3.36.1` to `5.0.0` cuts `Lite` cold ingest by **2.84×** (`123.3 s` → `43.3 s`) and idle `VmRSS` by **48%–55%**, while `--only-paths`, `--git-changed`, `--skip-linker`, `--skip-cross-file-resolve`, and `--skip-code-refs` avoid full re-indexes during routine edits. See [`NANO_V5_UPGRADE_BENCHMARK_REPORT.md`](./NANO_V5_UPGRADE_BENCHMARK_REPORT.md) for measurements and the remaining `5.0.1` upstream items.
-- **Engine-side FRs & upgrade tracking.** Historical `3.x` bottlenecks were tracked in [`ENGINE_FRS_FROM_CODEKB_2026-05-26.md`](./ENGINE_FRS_FROM_CODEKB_2026-05-26.md); current `5.0.0` comparison benchmarks and follow-up upstream items live in [`NANO_V5_UPGRADE_BENCHMARK_REPORT.md`](./NANO_V5_UPGRADE_BENCHMARK_REPORT.md).
+- **Cold-start cost is low in `0.4.0`, and persistent HTTP wins on repeat queries.** A warm HTTP daemon starts in `558 ms` (`discrete`), `657 ms` (`mega`), or `707 ms` (`wc256`) on the 1,151-file `Lite` corpus (`~195 MB` idle `VmRSS`) and serves cached wrapper queries at `0.37–0.83 ms` p50 (`98.0%` hit rate with `--wrapper-cache-size 128`).
+- **Nano `5.3.1` ingest speed and `--with-embeddings` trade-offs.** Fast cold ingest on `Lite` (`1,151` files seen, `1,053` code files incl. `.sh`/`.bash`/`.zsh`) completes in `~43 s` unloaded (`v0.3.0`) to `~60 s` under heavy host load (`v0.4.0`, load avg `~20`, with `+68%` more `MENTIONS` edges, `2,293` `Artifact` nodes, and PageRank `atlas`). Blocking `--with-embeddings` (symbol + `DocChunk` PQ-HNSW vectors) takes `16m41s` on `Lite`, so use `--background-quality` for repos `>~1k` files. See [`BENCHMARK_V040_REPORT.md`](./BENCHMARK_V040_REPORT.md) and [`NANO_V5_UPGRADE_BENCHMARK_REPORT.md`](./NANO_V5_UPGRADE_BENCHMARK_REPORT.md) for full measurements.
+- **Engine-side FRs & upgrade tracking.** Historical `3.x` bottlenecks live in [`ENGINE_FRS_FROM_CODEKB_2026-05-26.md`](./ENGINE_FRS_FROM_CODEKB_2026-05-26.md); current `v0.4.0` / Nano `5.3.1` benchmarks live in [`BENCHMARK_V040_REPORT.md`](./BENCHMARK_V040_REPORT.md).
 
 Use the plugin when the cross-modal / time-travel / catastrophe-prevention / answer-grounding value matters. The aggregate token win on broad workloads (−37 % on Full) is a bonus; the per-answer quality lift is the durable value.
 
@@ -93,7 +110,7 @@ cargo install heliosdb-codekb-mcp
 ```
 
 Current release:
-**[`0.4.0`](https://crates.io/crates/heliosdb-codekb-mcp)** (targeting
+**[`0.4.1`](https://crates.io/crates/heliosdb-codekb-mcp)** (targeting
 `heliosdb-nano 5.3.1`, published on crates.io, npm `@heliosdb/codekb-mcp`,
 Official MCP Registry `io.github.HeliosDatabase/heliosdb-codekb-mcp`,
 GitHub Releases, and `ghcr.io/heliosdatabase/heliosdb-codekb-mcp`).
@@ -109,7 +126,7 @@ updates are cached.
 <details>
 <summary>Alternative: pre-built binary</summary>
 
-Stripped binaries and `.sha256` checksums are attached to the `v0.4.0`
+Stripped binaries and `.sha256` checksums are attached to the `v0.4.1`
 GitHub Release for `linux-x86_64`, `linux-x86_64-manylinux_2_28`
 (verified `max GLIBC <= 2.28` for RHEL 8+ / AlmaLinux 8+ / Oracle Linux 8+),
 `linux-aarch64`, `macos-aarch64` (Apple Silicon with ONNX `code-embed`),
@@ -119,11 +136,11 @@ and use BM25 + lexical ranking):
 
 ```bash
 curl -L \
-  https://github.com/HeliosDatabase/HeliosDB-CodeKB-MCP/releases/download/v0.4.0/heliosdb-codekb-mcp-linux-x86_64 \
+  https://github.com/HeliosDatabase/HeliosDB-CodeKB-MCP/releases/download/v0.4.1/heliosdb-codekb-mcp-linux-x86_64 \
   -o ~/.local/bin/heliosdb-codekb-mcp
 chmod +x ~/.local/bin/heliosdb-codekb-mcp
 # Optional but recommended: verify against the release .sha256 asset
-curl -sL https://github.com/HeliosDatabase/HeliosDB-CodeKB-MCP/releases/download/v0.4.0/heliosdb-codekb-mcp-linux-x86_64.sha256
+curl -sL https://github.com/HeliosDatabase/HeliosDB-CodeKB-MCP/releases/download/v0.4.1/heliosdb-codekb-mcp-linux-x86_64.sha256
 ```
 
 </details>
@@ -141,13 +158,13 @@ docker run -d --name helios-codekb \
   -v /abs/path/to/your/project:/workspace:ro \
   -v helios-codekb:/data \
   -e HELIOS_AUTO_INGEST=1 \
-  ghcr.io/heliosdatabase/heliosdb-codekb-mcp:0.4.0
+  ghcr.io/heliosdatabase/heliosdb-codekb-mcp:0.4.1
 
 # Or run stdio MCP directly against a pre-indexed /data volume:
 docker run --rm -i \
   -v /abs/path/to/your/project:/workspace:ro \
   -v helios-codekb:/data \
-  ghcr.io/heliosdatabase/heliosdb-codekb-mcp:0.4.0 serve
+  ghcr.io/heliosdatabase/heliosdb-codekb-mcp:0.4.1 serve
 ```
 
 </details>
@@ -238,6 +255,18 @@ single `helios(action, args)` dispatcher.
 | `refresh_git_changes` | Incremental git-diff delta re-index (path-boundary checked) | No |
 | `get_kb_status` | KB health, indexed file/symbol counts, Nano `5.3.1` & cache stats | Yes |
 
+#### Choosing your MCP tool surface
+
+Both `initialize` and `server/discover` automatically emit surface-aware `instructions` matching the active mode:
+
+| Surface | Flag / config | `tools/list` size (`Lite`) | Best for |
+| --- | --- | ---: | --- |
+| **`discrete`** *(default)* | *(none)* or `--profile discrete` | `22,007 B` (10 tools) | Strict JSON Schema 2020-12 clients, MCP registries, modern cloud agents, and direct MCP worktree refresh/diff |
+| **Legacy compact** | `--legacy-compact-tool` (`--mega-tool`) | **`1,381 B`** (1 tool) | Small/local models (`7B–32B`) and native `ask` / `atlas` / `doc_drift` / `symbol_card` / `git_summary` actions |
+| **`standard` / `minimal` / `full`** | `--profile <name>` | `~19.8 KB`+ | Per-tool schemas for `helios_*` wrappers plus optional engine LSP/SQL/branch tools |
+
+See [Agent Integration & Tool Surfaces](./docs/guides/agent-integration-and-surfaces.md) for client snippets and tuning (`--max-tool-result-bytes 3072` cuts `5`-call `mega` wire payload by `-59.5%`).
+
 **As a Claude Code plugin** (gets you the `/codekb-setup`,
 `/codekb-ingest`, `/codekb-status` slash commands + the
 `codekb-pro-features` skill on top of the MCP server):
@@ -309,12 +338,12 @@ JSON-RPC `-32020`) and honours `--legacy-compact-tool` (`--mega-tool`),
 heliosdb-codekb-mcp status --source /abs/path/to/your/project
 ```
 
-You should see `kb-on-disk : exists` and a non-zero row count. In `0.3.0`,
-`status --source <path>` opens the KB read-only (`open_read_only`) so you can
-inspect live row counts and vector-index metadata even while `serve --http`
-is running. If `status` reports an interrupted ingest, just re-run
-`heliosdb-codekb-mcp ingest --source <path>` — the checkpoint resumes
-from the last completed phase.
+You should see `kb-on-disk : exists` and a non-zero row count. Since `0.3.0+`
+(`0.4.1` current), `status --source <path> [--branch auto]` opens the KB read-only
+(`open_read_only`) so you can inspect live row counts, CoW branches, and vector-index
+metadata even while `serve --http` is running. If `status` reports an interrupted
+ingest, just re-run `heliosdb-codekb-mcp ingest --source <path>` — the checkpoint
+resumes from the last completed phase.
 
 ## What it is
 
@@ -409,13 +438,32 @@ heliosdb-codekb-mcp ingest --source /abs/path \
     --llm-distill-batch-size 8
 ```
 
+## Flagship `v0.4.0` Workflows (Quick Start)
+
+### Prose, Runbook KBs & Multilingual Search
+- Honors `.gitignore` outside Git repos (`require_git(false)`) and `.heliosignore`; skips lockfiles and structured data blobs `> 64 KiB` unless `--include-data-files` is set.
+- Strips leading YAML frontmatter into inherited `doc_meta` on every chunk; supports bounded `content_mode` (`frontmatter` | `excerpt` | `metadata_only` | `full`) and `line_range`.
+- Use `--embed-model multilingual-e5-small` for non-English/mixed docs (pinned to `${XDG_CACHE_HOME:-~/.cache}/heliosdb-codekb-mcp/models`). → [Full guide](./docs/guides/prose-and-runbook-kbs.md)
+
+### KB Atlas, Operational Artifacts & `AGENTS.md`
+- Extracts scripts, playbooks, CLI flags, and Markdown links into `Artifact` nodes (`REFERENCES_ARTIFACT`, `DOC_LINKS_TO`) for 1-call reverse fan-out, and computes a unified PageRank KB `atlas`.
+- Materialize a turn-1 navigation block idempotently into `AGENTS.md`: `heliosdb-codekb-mcp emit-agents-md --source /abs/path --out AGENTS.md`. → [Full guide](./docs/guides/atlas-artifacts-and-agents-md.md)
+
+### Stale-Doc Drift Detection in CI
+- Bind separate code/script repos (including `.sh`/`.bash`/`.zsh` via `tree-sitter-bash`) and runbook exports in `--mode hybrid`, then gate PRs with `heliosdb-codekb-mcp drift --kb /abs/path/to/shared-kb --json --fail-on-drift`. → [Full guide](./docs/guides/doc-drift-and-ci.md)
+
+### Zero-Copy Git Worktree CoW Branches
+- Layer a linked `git worktree` onto a lightweight Nano `5.3.1` CoW branch inside the primary repo's `.helios-kb`: `heliosdb-codekb-mcp ingest --source /path/to/worktree --branch auto --git-changed`.
+- Query any branch via `branch="..."` or run zero-checkout cross-branch `diff_ast(branch_a="main", branch_b="feat_wt")`. → [Full guide](./docs/guides/git-worktree-branches.md)
+
 ## Ingest tiers
 
 Three knobs, picked at `init --ingest` or `ingest` time, scaling
 quality vs. wall time (baseline pilot times below are from
 `~/Helios/Nano`, 666 files / 18 k symbols / 115 k refs on `0.2.x`;
-see [NANO_V5_UPGRADE_BENCHMARK_REPORT.md](./NANO_V5_UPGRADE_BENCHMARK_REPORT.md)
-for `0.3.0` / Nano `5.0.0` numbers on `Lite`):
+see [BENCHMARK_V040_REPORT.md](./BENCHMARK_V040_REPORT.md) and
+[NANO_V5_UPGRADE_BENCHMARK_REPORT.md](./NANO_V5_UPGRADE_BENCHMARK_REPORT.md)
+for `0.4.0` / Nano `5.3.1` and `0.3.0` / Nano `5.0.0` numbers on `Lite`):
 
 | Tier                       | Flag                    | Pilot wall   | What lights up                                  |
 |----------------------------|-------------------------|--------------|-------------------------------------------------|

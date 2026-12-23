@@ -1,6 +1,6 @@
 {
   "name": "@heliosdb/codekb-mcp-linux-arm64",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "description": "Prebuilt heliosdb-codekb-mcp binary for Linux aarch64 (full ONNX code-embed).",
   "license": "Apache-2.0",
   "repository": {

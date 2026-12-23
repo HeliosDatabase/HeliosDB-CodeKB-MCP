@@ -1,6 +1,6 @@
 {
   "name": "@heliosdb/codekb-mcp",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "mcpName": "io.github.HeliosDatabase/heliosdb-codekb-mcp",
   "description": "Local MCP server for code+docs knowledge bases, embedding HeliosDB-Nano.",
   "license": "Apache-2.0",
@@ -31,10 +31,10 @@
     "node": ">=18.0.0"
   },
   "optionalDependencies": {
-    "@heliosdb/codekb-mcp-linux-x64": "0.4.0",
-    "@heliosdb/codekb-mcp-linux-x64-manylinux": "0.4.0",
-    "@heliosdb/codekb-mcp-linux-arm64": "0.4.0",
-    "@heliosdb/codekb-mcp-darwin-arm64": "0.4.0",
-    "@heliosdb/codekb-mcp-darwin-x64": "0.4.0"
+    "@heliosdb/codekb-mcp-linux-x64": "0.4.1",
+    "@heliosdb/codekb-mcp-linux-x64-manylinux": "0.4.1",
+    "@heliosdb/codekb-mcp-linux-arm64": "0.4.1",
+    "@heliosdb/codekb-mcp-darwin-arm64": "0.4.1",
+    "@heliosdb/codekb-mcp-darwin-x64": "0.4.1"
   }
 }

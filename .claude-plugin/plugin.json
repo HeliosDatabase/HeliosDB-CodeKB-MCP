@@ -1,7 +1,7 @@
 {
   "name": "heliosdb-codekb",
-  "description": "Token-saving code+docs KB for Claude Code. Tree-sitter LSP queries, exact file/doc lookups, GraphRAG section retrieval, cross-modal text-to-code MENTIONS, time-travel branches, and AST diff, served via local MCP over loopback HTTP or stdio fallback. Powered by HeliosDB-Nano so retrieval rides on ART indexes, BM25, HNSW, and typed graph edges instead of file walks.",
-  "version": "0.4.0",
+  "description": "Token-saving code+docs KB for Claude Code (HeliosDB-Nano 5.3.1). MCP 2026-07-28 discrete tools, hybrid search, GraphRAG, AST/LSP, inherited YAML frontmatter doc_meta, operational Artifact fan-out, KB atlas, doc_drift, and zero-copy Git worktree CoW branches.",
+  "version": "0.4.1",
   "author": {
     "name": "Dimensigon"
   },

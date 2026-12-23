@@ -115,7 +115,7 @@ pub const DISCRETE_TOOLS: &[DiscreteToolDesc] = &[
     DiscreteToolDesc {
         name: "lookup_file_or_doc",
         title: "Lookup file or documentation",
-        description: "Fetch an exact file/line slice, documentation outline, or Markdown/PDF section from the KB. When to use: reading a known path, line range, or doc section. When not to use: semantic symbol discovery (call search_code_hybrid) or symbol call graphs (call get_call_hierarchy).",
+        description: "Fetch an exact file/line slice, YAML frontmatter doc_meta (content_mode=\"frontmatter\"), line_range slice, doc outline, or Markdown/PDF section from the KB. When to use: reading a known path, frontmatter metadata, line range, or doc section. When not to use: semantic symbol discovery (call search_code_hybrid) or symbol call graphs (call get_call_hierarchy).",
         read_only: true,
         destructive: false,
         idempotent: true,
@@ -690,8 +690,25 @@ fn handle_lookup_file_or_doc(
     }
 
     let mut fwd = args.as_object().cloned().unwrap_or_default();
-    if !fwd.contains_key("include_content") {
-        fwd.insert("include_content".to_string(), json!(true));
+    let content_mode = opt_str(args, "content_mode").map(|s| s.trim().to_ascii_lowercase());
+    match content_mode.as_deref() {
+        Some("metadata_only") => {
+            fwd.insert("content_mode".to_string(), json!("none"));
+            fwd.insert("include_content".to_string(), json!(false));
+        }
+        Some("none") | Some("frontmatter") => {
+            fwd.insert("include_content".to_string(), json!(false));
+        }
+        Some("excerpt") | Some("full") => {
+            if !fwd.contains_key("include_content") {
+                fwd.insert("include_content".to_string(), json!(true));
+            }
+        }
+        _ => {
+            if !fwd.contains_key("include_content") {
+                fwd.insert("include_content".to_string(), json!(true));
+            }
+        }
     }
     let fwd_val = JsonValue::Object(fwd);
 
@@ -1462,9 +1479,9 @@ fn schema_search_graph_context_in() -> JsonValue {
         "required": ["seed_text"],
         "properties": {
             "seed_text": { "type": "string", "minLength": 1, "description": "Seed text, symbol name, or concept to match starting graph nodes." },
-            "seed_kinds": { "type": "array", "maxItems": 20, "items": { "type": "string", "minLength": 1 }, "description": "Optional node_kind filter for seed nodes (e.g. CodeSymbol, DocSection, DocChunk)." },
+            "seed_kinds": { "type": "array", "maxItems": 20, "items": { "type": "string", "minLength": 1 }, "description": "Optional node_kind filter for seed nodes (e.g. CodeSymbol, DocSection, DocChunk, Artifact)." },
             "hops": { "type": "integer", "minimum": 0, "maximum": 6, "default": 2, "description": "Maximum BFS traversal hops from matched seed nodes." },
-            "edge_kinds": { "type": "array", "maxItems": 20, "items": { "type": "string", "minLength": 1 }, "description": "Optional edge_kind filter (e.g. CALLS, IMPORTS, MENTIONS, PART_OF)." },
+            "edge_kinds": { "type": "array", "maxItems": 20, "items": { "type": "string", "minLength": 1 }, "description": "Optional edge_kind filter (e.g. CALLS, IMPORTS, MENTIONS, REFERENCES_ARTIFACT, DOC_LINKS_TO, PART_OF)." },
             "direction": { "type": "string", "enum": ["out", "in", "both"], "default": "both", "description": "Graph edge traversal direction." },
             "limit": { "type": "integer", "minimum": 1, "maximum": 100, "default": 25, "description": "Maximum context rows to return." },
             "scoring": { "type": "string", "enum": ["substring", "bm25", "hybrid_rrf"], "default": "hybrid_rrf", "description": "Seed ranking mode." },
@@ -1508,7 +1525,7 @@ fn schema_lookup_file_or_doc_in() -> JsonValue {
                 "items": { "type": "integer", "minimum": 1 },
                 "description": "Optional 1-based inclusive [start_line, end_line] slice."
             },
-            "content_mode": { "type": "string", "enum": ["excerpt", "full", "metadata_only"], "default": "excerpt", "description": "How much content to return for matched files or documents." },
+            "content_mode": { "type": "string", "enum": ["excerpt", "frontmatter", "full", "metadata_only"], "default": "excerpt", "description": "How much content to return: frontmatter returns inherited YAML doc_meta without the body, excerpt returns a bounded slice, metadata_only returns path/size stats, full returns full text within budget." },
             "include_content": { "type": "boolean", "default": true, "description": "Whether to include file/doc text content in matches." },
             "max_matches": { "type": "integer", "minimum": 1, "maximum": 50, "default": 10, "description": "Maximum number of file/doc matches or sections to return." },
             "budget_tokens": { "type": "integer", "minimum": 100, "maximum": 20000, "default": 1200, "description": "Approximate token budget for returned text excerpts." },
@@ -1914,5 +1931,68 @@ mod tests {
             .unwrap();
         assert_eq!(res["nano_version"], "5.3.1");
         assert_eq!(res["status"], "empty");
+    }
+
+    #[test]
+    fn lookup_file_or_doc_frontmatter_and_metadata_only_omit_body() {
+        let td = tempfile::tempdir().unwrap();
+        let src = td.path().join("repo");
+        let kb = td.path().join("kb");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(
+            src.join("runbook.md"),
+            "---\nid: \"42\"\nsource_url: https://wiki.example.internal/42\nupdated_at: 2026-12-01\n---\n\n# Runbook\n\nBody text that must not appear in frontmatter or metadata_only mode.\n",
+        )
+        .unwrap();
+        let db = EmbeddedDatabase::new(&kb).unwrap();
+        ingest::ingest(
+            &db,
+            IngestOptions {
+                source_root: src,
+                kb_dir: kb,
+                include_binary_docs: false,
+                force_reparse: false,
+                durable_writes: false,
+                with_embeddings: false,
+                embed_model: EmbedModelPreset::default(),
+                include_data_files: false,
+                max_data_file_bytes: ingest::DEFAULT_MAX_DATA_FILE_BYTES,
+                background_quality: false,
+                skip_linker: false,
+                skip_cross_file_resolve: false,
+                skip_code_refs: false,
+                skip_code_graph: false,
+                only_paths: None,
+                vector_compression: VectorCompression::Auto,
+                branch: None,
+                from_branch: None,
+                reset_branch: false,
+                is_hybrid_kb: false,
+                llm_distill: None,
+            },
+        )
+        .unwrap();
+
+        let fm = dispatch_discrete(
+            &db,
+            None,
+            "lookup_file_or_doc",
+            &json!({"path": "runbook.md", "content_mode": "frontmatter"}),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(fm["matches"][0]["doc_meta"]["id"], "42");
+        assert!(fm["matches"][0].get("content").is_none());
+
+        let meta = dispatch_discrete(
+            &db,
+            None,
+            "lookup_file_or_doc",
+            &json!({"path": "runbook.md", "content_mode": "metadata_only"}),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(meta["matches"][0]["content_mode"], "none");
+        assert!(meta["matches"][0].get("content").is_none());
     }
 }

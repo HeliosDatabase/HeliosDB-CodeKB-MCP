@@ -1,74 +1,77 @@
 ---
 name: codekb-pro-features
-description: Power-user features exposed by the heliosdb-codekb MCP server — time-travel, branch queries, AST diff, HTTP transport, hybrid search, cross-modal MENTIONS. Use when the user asks about historical code state, comparing branches, diffing implementations, or needs a non-stdio MCP transport.
+description: Power-user features exposed by heliosdb-codekb-mcp v0.4.0 — inherited YAML frontmatter doc_meta, bounded content_mode/line_range, cross-modal Artifact/DOC_LINKS_TO/MENTIONS edges, KB atlas, doc_drift, zero-copy Git worktree CoW branches, AST diff, and HTTP transport. Use when guiding agents or configuring code+docs KBs.
 ---
 
-The heliosdb-codekb MCP server inherits its tool surface from **HeliosDB-Nano** (a PostgreSQL-compatible embedded DB with vector + graph + time-travel). Most users never realise the engine gives them more than tree-sitter / file-grep would. Surface these when relevant.
+`heliosdb-codekb-mcp` v0.4.0 embeds **HeliosDB-Nano 5.3.1** (SQL + BM25 + PQ-HNSW vector + typed graph + copy-on-write branching) and serves MCP `2026-07-28` with automatic surface-aware `instructions` on `initialize` and `server/discover`.
 
-## Time-travel: "what did this look like before?"
+## Default 10 discrete MCP tools (`discrete`)
 
-The engine indexes content under a logical time/branch axis. Tools that accept time-travel parameters can answer "show me the implementation of `foo` as it was at commit X / on branch Y / before date Z".
+Prefer these exact tools on the default server surface:
 
-Available via:
+| Task | Tool & key parameters |
+|---|---|
+| Conceptual / hybrid symbol search | `search_code_hybrid(query="...", lang?, kind?, path_glob?, branch?)` |
+| Broad architecture / prose / cross-modal context | `search_graph_context(seed_text="...", hops=1..2, max_chunks_per_doc=2, edge_kinds?, branch?)` |
+| Operational artifact reverse fan-out | `search_graph_context(seed_text="exacc_adhoc_cmd.yml", seed_kinds=["Artifact"], edge_kinds=["REFERENCES_ARTIFACT", "DOC_LINKS_TO"])` |
+| YAML frontmatter check (`id`, `source_url`, `updated_at`) | `lookup_file_or_doc(path="runbooks/x.md", content_mode="frontmatter")` |
+| Metadata-only stat check (no body) | `lookup_file_or_doc(path="src/x.rs", content_mode="metadata_only")` |
+| Exact line slice / bounded excerpt | `lookup_file_or_doc(path="src/x.rs", content_mode="excerpt", line_range=[10, 60])` |
+| Symbol definition / references / call tree | `get_symbol_definition`, `find_symbol_references`, `get_call_hierarchy(direction="incoming\|outgoing")` |
+| Structural AST diff across branches/commits | `diff_ast(path?, branch_a="main", branch_b="feat_wt")` |
+| Refresh worktree changes or inspect branches | `refresh_git_changes(branch?)`, `index_repository(path?, branch?)`, `get_kb_status(include_branches=true)` |
 
-- `heliosdb_query` with `WITH CONTEXT (… AS OF NOW … )` — explicit SQL.
-- `heliosdb_time_travel` — direct MCP tool. Parameters include `as_of_timestamp` and `branch`.
-- `heliosdb_branch_list` / `heliosdb_branch_diff` (`branch_list` / `branch_diff` in mega-tool mode), plus optional `branch` parameter on plugin wrappers, `helios_lsp_*`, and `helios_graphrag_search`.
+## Legacy compact / standard wrapper tools (`--legacy-compact-tool` or `--profile standard`)
 
-**Typical worktree / branch pattern:** Run `heliosdb-codekb-mcp ingest --source <worktree_path> --branch auto --git-changed` to index branch deltas into a zero-copy HeliosDB-Nano CoW branch over your existing `.helios-kb`, then query `branch="feature_wt"` or compare `helios(action="git_summary", args={"branch_a": "main", "branch_b": "feature_wt"})` / `helios_ast_diff(path=..., at_a={"branch": "main"}, at_b={"branch": "feature_wt"})`. Far smaller token footprint than `git diff` because it returns *typed AST deltas*, not raw lines.
+When started with `--legacy-compact-tool` (alias `--mega-tool`) or `--profile standard`, the server exposes high-level router/orientation wrappers:
 
-## AST diff (cross-branch or cross-commit)
+| Question shape | Action (`helios(action, args)`) or `helios_*` tool |
+|---|---|
+| General repository or runbook question | `helios(action="ask", args={"question": "...", "max_chunks_per_doc": 2})` |
+| KB orientation (hub docs, shared artifacts, clusters) | `helios(action="atlas", args={"section": "all", "limit": 12})` |
+| YAML frontmatter / bounded doc slice | `helios(action="doc_lookup", args={"path": "docs/x.md", "content_mode": "frontmatter"\|"excerpt", "line_range": [12, 40]})` |
+| Stale runbook / doc drift check | `helios(action="doc_drift", args={"limit": 25, "path_prefix": "runbooks/"})` |
+| Symbol signature + callers + callees | `helios_symbol_card(qualified_name="X")` |
+| Semantic symbol search | `helios(action="semantic_filter", args={"query": "..."})` |
+| Cross-branch / commit structural diff | `helios(action="git_summary", args={"branch_a": "main", "branch_b": "feat_wt"})` |
+| Raw database branch inspection | `helios(action="branch_list")`, `helios(action="branch_diff", args={"source": "main", "target": "feat_wt"})` |
 
-`helios_ast_diff` returns symbol-level adds / removes / signature-changes between two versions, not raw text diff. For agents auditing API drift this is dramatically cheaper than reading both file versions.
+## Zero-copy Git worktree & CoW branches
 
-## Hybrid search (BM25 + vector + graph)
-
-- `helios_graphrag_search` — seed (BM25 or vector) → BFS expand over the typed graph (`PART_OF`, `MENTIONS`, `CALLS`, `REFERENCES`) → return the smallest matching subgraph.
-- `heliosdb_hybrid_search` — direct BM25 + HNSW fusion on a user table; useful when querying ingested doc text directly.
-- `heliosdb_bm25_index` — create a BM25 index on any text column (e.g. a project's `CHANGELOG` ingested into the `docs` table).
-
-## Cross-modal MENTIONS
-
-The plugin's post-ingest linker emits `MENTIONS` edges from doc text nodes to `_hdb_code_symbols`. A `helios_graphrag_search "FastEmbedder"` traverses both halves in one round trip — agent gets the README section AND the symbol back, not two queries' worth of context.
-
-## Transport modes
-
-Default plugin install should use a loopback HTTP daemon (one server per KB). That lets Claude Code, Codex, Cursor, and other local clients share a warm embedded process and avoids multiple stdio sessions trying to open the same KB lock. Run:
+Index changes on a linked `git worktree` without duplicating `.helios-kb`:
 
 ```bash
-heliosdb-codekb-mcp serve --source <path> --http 127.0.0.1:8765 --wrapper-cache-size 128
+heliosdb-codekb-mcp ingest --source <worktree_path> --branch auto --git-changed
 ```
 
-and any MCP-aware client can hit `POST /`, `GET /ws`, `GET /sse`, or `GET /info` (cache stats). The plugin's `/codekb-status --mcp-url …` reads `/info`; `heliosdb-codekb-mcp doctor --source <path> --mcp-url …` diagnoses config, HTTP reachability, and KB lock holders.
+Linked worktrees resolve the primary repository KB automatically via `git rev-parse --git-common-dir`, sanitize the branch name (e.g., `feature/wt` → `feature_wt`), and layer only changed files onto a CoW branch. Query with `branch="feature_wt"` or compare via `diff_ast(branch_a="main", branch_b="feature_wt")`.
 
-## Tuning knobs worth knowing
+## Prose, runbooks, drift & hygiene
 
-- `--durable-writes` on `ingest`: switch to `WalSyncModeConfig::Sync` (fsync per write). Default is `Async` since the KB is regenerable from source. Mention only if user explicitly asks for crash-safe ingest.
-- Result cache (engine-side per-process LRU): `read-only` tools like `helios_lsp_*` and `helios_graphrag_search` are auto-cached. Repeated identical calls cost zero engine work. Hit rate is visible via `/codekb-status --mcp-url …`.
+- **Non-Git folders & `.heliosignore`:** `.gitignore` is honored outside `.git` (`require_git(false)`); `.heliosignore` adds KB-specific exclusions.
+- **Data-blob guard:** Lockfiles and `.json`/`.jsonl`/`.csv`/`.xml` blobs `> 64 KiB` are skipped unless `--include-data-files` or `--max-data-file-bytes N` is passed.
+- **Inherited frontmatter & breadcrumbs:** Leading YAML frontmatter is stripped from chunk vectors and attached as `doc_meta` on every chunk; chunks carry `[Title | Heading Path | artifacts: ...]` prefixes deterministically.
+- **Multilingual ONNX:** Default is `bge-small-en-v1.5`; pass `--embed-model multilingual-e5-small` for non-English/mixed docs (pinned to `${XDG_CACHE_HOME:-~/.cache}/heliosdb-codekb-mcp/models`).
+- **Native shell AST:** `.sh`, `.bash`, and `.zsh` scripts are parsed with `tree-sitter-bash` and bind to Markdown `Artifact` edges in `--mode hybrid` KBs.
+- **CLI helpers:**
+  - `heliosdb-codekb-mcp emit-agents-md --source <path> --out AGENTS.md` (idempotent managed atlas block)
+  - `heliosdb-codekb-mcp drift --source <path> --json --fail-on-drift` (CI stale-doc gate)
+  - `heliosdb-codekb-mcp doctor --source <path> --hygiene` (blob skew, language/embedder fit, zero cross-doc edges, stray `.fastembed_cache`)
 
-## Compression-mode tool mapping (Phase 1)
+## Transport & tuning
 
-The plugin ships compact **wrapper tools** that compose engine library calls into one distilled response. They are smaller-by-design than the equivalent engine-primitive sequence. The agent should prefer them when one applies:
+Run one warm loopback HTTP daemon per KB so local clients share one embedded database and LRU cache:
 
-| Question shape | Prefer this wrapper | Instead of |
-|---|---|---|
-| General repository question | `helios(action="ask", args={"question":"..."})` or `helios_ask(question="...")` | model-selected Read/Grep loops |
-| "Describe the architecture" / KB orientation | `helios(action="atlas")` or `helios_repo_summary(detail="file_index")` | walking `Read` over many files |
-| Exact file/path question ("show README.md", "where is Cargo.toml") | `helios(action="file_lookup", args={"path":"README.md","content_mode":"excerpt"})` | broad GraphRAG search or full-file Read |
-| Exact doc / frontmatter / section query | `helios(action="doc_lookup", args={"path":"docs/foo.md","content_mode":"frontmatter"})` | full-file `Read` just to inspect metadata |
-| Doc question ("where do the docs cover X") | `helios(action="ask", args={"question":"X"})` or `helios_outline_first(query="X")` → `helios_doc_drill(section_id)` | unchunked large text dumps |
-| "Where is `X` defined / who calls it" | `helios_symbol_card(qualified_name="X")` | `Read` + `Grep` loop or `helios_lsp_definition` + `helios_lsp_references` separately |
-| Stale runbook / doc drift check | `helios(action="doc_drift")` or `heliosdb-codekb-mcp drift --source <path>` | manual timestamp cross-checks |
-| Diff / refactor audit ("what changed between A and B") | `helios_git_summary(commit_a, commit_b)` or `helios(action="git_summary", args={"branch_a":"main","branch_b":"feat"})` | `Bash(git diff)` |
+```bash
+heliosdb-codekb-mcp serve --source <path> --http 127.0.0.1:8765 --wrapper-cache-size 128 --max-tool-result-bytes 3072
+```
 
-`helios_semantic_filter` and persistent vector search (`wrappers-semantic` + `code-embed`) are enabled in default builds (`bge-small-en-v1.5`, with `--embed-model multilingual-e5-small` for non-English KBs). Use `heliosdb-codekb-mcp doctor --source <path> --hygiene` to audit model language fit and corpus hygiene, or `emit-agents-md` to materialize an `AGENTS.md` routing block.
-
-Each wrapper is gated by the active `--profile`. The default compact mode advertises one `helios(action,args)` gateway; explicit `standard` profile advertises wrappers plus a curated read-only engine subset; `minimal` drops the engine LSP/branch tools entirely; `full` is pass-through.
-
-**Falling back:** if a wrapper returns `{"status": "not_found"}` or `{"status": "cards_not_built"}`, drop down to the engine-primitive tools (`helios_lsp_*`, `helios_graphrag_search`). The wrappers degrade gracefully — they never block a question.
+- Routes: `POST /`, `POST /mcp`, `GET /ws`, `GET /sse`, `GET /info`, `GET /health` (`GET`/`DELETE /mcp` return `405 Allow: POST`).
+- Non-loopback binds are refused unless `HELIOS_ALLOW_NON_LOOPBACK_HTTP=1` is set intentionally.
+- `--max-tool-result-bytes 3072` keeps local 30B-class model contexts lean when callers request full excerpts.
 
 ## What this plugin is NOT
 
-- **Not a code formatter / linter.** No `helios_format` / `helios_lint`. Use language-native tools.
-- **Not auto-re-indexing.** The plugin only re-ingests when the user runs `/codekb-ingest`. Suggest this after meaningful changes.
-- **Not a shared network service by default.** HTTP binds are loopback-only unless the operator explicitly sets `HELIOS_ALLOW_NON_LOOPBACK_HTTP=1`.
+- **Not a formatter / linter.** Use language-native tools.
+- **Not auto-re-indexing.** Re-ingest with `/codekb-ingest`, `refresh_git_changes`, or `ingest --branch auto --git-changed` after material edits.
+- **Not a shared network service by default.** Loopback-only unless explicitly opted out.

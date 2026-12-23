@@ -2,7 +2,7 @@
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.HeliosDatabase/heliosdb-codekb-mcp",
   "title": "HeliosDB CodeKB MCP",
-  "description": "Local code and docs KB MCP server powered by HeliosDB-Nano (hybrid search, GraphRAG, AST/LSP).",
+  "description": "Local code+docs KB MCP (Nano 5.3.1): hybrid search, GraphRAG, LSP, frontmatter, drift & worktrees.",
   "websiteUrl": "https://github.com/HeliosDatabase/HeliosDB-CodeKB-MCP",
   "icons": [
     {
@@ -17,12 +17,12 @@
     "url": "https://github.com/HeliosDatabase/HeliosDB-CodeKB-MCP",
     "source": "github"
   },
-  "version": "0.4.0",
+  "version": "0.4.1",
   "packages": [
     {
       "registryType": "npm",
       "identifier": "@heliosdb/codekb-mcp",
-      "version": "0.4.0",
+      "version": "0.4.1",
       "runtimeHint": "npx",
       "transport": {
         "type": "stdio"
@@ -41,7 +41,7 @@
     },
     {
       "registryType": "oci",
-      "identifier": "ghcr.io/heliosdatabase/heliosdb-codekb-mcp:0.4.0",
+      "identifier": "ghcr.io/heliosdatabase/heliosdb-codekb-mcp:0.4.1",
       "transport": {
         "type": "stdio"
       }

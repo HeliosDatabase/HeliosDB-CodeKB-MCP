@@ -284,6 +284,9 @@ fn prose_ask_frontmatter_artifacts_atlas_and_hygiene() {
     ]);
     let agents_body = std::fs::read_to_string(&agents_file).unwrap();
     assert!(agents_body.contains("<!-- HELIOS-CODEKB-ATLAS:START -->"));
+    assert!(agents_body.contains("lookup_file_or_doc"));
+    assert!(agents_body.contains("search_graph_context"));
+    assert!(agents_body.contains(r#"args={"question":"#));
     assert!(agents_body.contains("exacc_adhoc_cmd.yml"));
     assert!(agents_body.contains("# Workspace Rules"));
     env.run_ok(&[

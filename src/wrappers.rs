@@ -2418,6 +2418,13 @@ fn render_lookup_matches(
 ) -> (Vec<JsonValue>, Vec<JsonValue>, Vec<JsonValue>) {
     let explicit_mode = arg_str_opt(args, "content_mode")
         .map(|s| s.trim().to_ascii_lowercase())
+        .map(|s| {
+            if s == "metadata_only" {
+                "none".to_string()
+            } else {
+                s
+            }
+        })
         .filter(|s| matches!(s.as_str(), "none" | "frontmatter" | "excerpt" | "full"));
     let line_range = parse_line_range_arg(args);
     let effective_mode = match explicit_mode.as_deref() {
