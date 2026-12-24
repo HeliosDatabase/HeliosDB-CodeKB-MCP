@@ -673,3 +673,124 @@ jobs:
         run: |
           ./mcp-publisher login github-oidc
           ./mcp-publisher publish
+
+  homebrew-tap:
+    name: Update Homebrew tap
+    needs: [create-release, attach-binaries]
+    if: ${{ !cancelled() && needs.create-release.result == 'success' && needs.attach-binaries.result == 'success' && (github.event_name == 'push' || inputs.build_binaries) && !contains(needs.create-release.outputs.tag, '-') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Bump HeliosDatabase/homebrew-tap formula
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          RELEASE_TAG: ${{ needs.create-release.outputs.tag }}
+          VERSION: ${{ needs.create-release.outputs.version }}
+        run: |
+          set -euo pipefail
+          if [ -z "${TAP_TOKEN:-}" ]; then
+            echo "HOMEBREW_TAP_TOKEN not set; skipping Homebrew tap update."
+            exit 0
+          fi
+          mkdir -p dl
+          gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --dir dl --pattern SHA256SUMS
+          python3 - <<'PY' > dl/formula_vars.sh
+          import pathlib, re, shlex, sys
+
+          sums = {}
+          for line in pathlib.Path("dl/SHA256SUMS").read_text().splitlines():
+              parts = line.strip().split()
+              if len(parts) >= 2:
+                  digest = parts[0].lower()
+                  name = parts[-1].lstrip("*")
+                  if name.startswith("./"):
+                      name = name[2:]
+                  sums[name] = digest
+
+          assets = {
+              "MAC_ARM": "heliosdb-codekb-mcp-macos-aarch64",
+              "MAC_X64": "heliosdb-codekb-mcp-macos-x86_64",
+              "LIN_ARM": "heliosdb-codekb-mcp-linux-aarch64",
+              "LIN_X64": "heliosdb-codekb-mcp-linux-x86_64-manylinux_2_28",
+          }
+
+          for env_key, asset in assets.items():
+              digest = sums.get(asset, "")
+              if not re.fullmatch(r"[0-9a-f]{64}", digest) or digest == "0" * 64:
+                  print(f"::error::Missing or invalid SHA-256 for {asset} in SHA256SUMS: {digest!r}", file=sys.stderr)
+                  sys.exit(1)
+              print(f"{env_key}={shlex.quote(digest)}")
+          PY
+          # shellcheck source=/dev/null
+          source dl/formula_vars.sh
+          git clone "https://x-access-token:${TAP_TOKEN}@github.com/HeliosDatabase/homebrew-tap.git" tap
+          mkdir -p tap/Formula
+          VERSION="$VERSION" MAC_ARM="$MAC_ARM" MAC_X64="$MAC_X64" LIN_X64="$LIN_X64" LIN_ARM="$LIN_ARM" python3 - <<'PY' > tap/Formula/heliosdb-codekb-mcp.rb
+          import os, textwrap
+          v = os.environ["VERSION"]
+          print(textwrap.dedent('''class HeliosdbCodekbMcp < Formula
+            desc "Codebase knowledge base and MCP server powered by HeliosDB-Nano"
+            homepage "https://github.com/HeliosDatabase/HeliosDB-CodeKB-MCP"
+            version "{v}"
+            license "Apache-2.0"
+
+            on_macos do
+              on_arm do
+                url "https://github.com/HeliosDatabase/HeliosDB-CodeKB-MCP/releases/download/v{v}/heliosdb-codekb-mcp-macos-aarch64"
+                sha256 "{mac_arm}"
+              end
+              on_intel do
+                url "https://github.com/HeliosDatabase/HeliosDB-CodeKB-MCP/releases/download/v{v}/heliosdb-codekb-mcp-macos-x86_64"
+                sha256 "{mac_x64}"
+              end
+            end
+
+            on_linux do
+              on_arm do
+                url "https://github.com/HeliosDatabase/HeliosDB-CodeKB-MCP/releases/download/v{v}/heliosdb-codekb-mcp-linux-aarch64"
+                sha256 "{lin_arm}"
+              end
+              on_intel do
+                url "https://github.com/HeliosDatabase/HeliosDB-CodeKB-MCP/releases/download/v{v}/heliosdb-codekb-mcp-linux-x86_64-manylinux_2_28"
+                sha256 "{lin_x64}"
+              end
+            end
+
+            def install
+              candidate = Dir["heliosdb-codekb-mcp*"].find {{ |f| File.file?(f) }}
+              raise "heliosdb-codekb-mcp binary not found" unless candidate
+
+              bin.install candidate => "heliosdb-codekb-mcp"
+            end
+
+            def caveats
+              <<~EOS
+                Quickstart:
+                  heliosdb-codekb-mcp init --source . --ingest
+                  heliosdb-codekb-mcp serve --source . --http 127.0.0.1:8765 --wrapper-cache-size 128
+
+                Notes:
+                - Prebuilt Linux x86_64 binaries target portable manylinux_2_28 (glibc >= 2.28).
+                - The Intel macOS (x86_64) build omits ONNX code embeddings and uses lexical fallback.
+              EOS
+            end
+
+            test do
+              assert_match version.to_s, shell_output("#{{bin}}/heliosdb-codekb-mcp --version 2>&1")
+            end
+          end'''.format(
+              v=v,
+              mac_arm=os.environ["MAC_ARM"],
+              mac_x64=os.environ["MAC_X64"],
+              lin_x64=os.environ["LIN_X64"],
+              lin_arm=os.environ["LIN_ARM"],
+          )))
+          PY
+          cd tap
+          git config user.name "HeliosDB"
+          git config user.email "support@heliosdb.com"
+          git add Formula/heliosdb-codekb-mcp.rb
+          git diff --cached --quiet || (git commit -m "heliosdb-codekb-mcp ${VERSION}" && git push origin HEAD)
