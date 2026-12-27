@@ -380,6 +380,7 @@ pub const DISCRETE_TOOLS: &[DiscreteToolDesc] = &[
     },
 ];
 
+#[cfg(test)]
 pub fn discrete_tools_descriptors() -> Vec<JsonValue> {
     discrete_tools_descriptors_for_profile(false)
 }
@@ -422,6 +423,7 @@ pub fn wrap_discrete_call_result(inner: JsonValue) -> JsonValue {
     }
 }
 
+#[cfg(test)]
 pub fn dispatch_discrete(
     db: &EmbeddedDatabase,
     ctx: Option<&RuntimeContext>,
@@ -2350,10 +2352,7 @@ fn dispatch_context_tool(
                         crate::ctx_chunk::html_to_readable(&fetched.body_text),
                     )
                 } else {
-                    (
-                        crate::ctx_chunk::ChunkKind::Text,
-                        fetched.body_text.clone(),
-                    )
+                    (crate::ctx_chunk::ChunkKind::Text, fetched.body_text.clone())
                 };
                 let chunks = crate::ctx_chunk::chunk_text(
                     &indexed_text,

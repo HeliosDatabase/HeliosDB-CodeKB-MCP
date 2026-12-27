@@ -125,6 +125,7 @@ pub struct StoreSourceReq {
 /// Result returned after storing or deduplicating a context source.
 #[derive(Debug, Clone)]
 pub struct StoreSourceResult {
+    #[allow(dead_code)]
     pub id: u64,
     pub handle: String,
     pub spooled: bool,
@@ -291,11 +292,7 @@ impl ContextStore {
 
     /// Resolve the active session identifier from explicit arg, MCP `_meta`,
     /// host environment variables, or the store's recorded `active_session`.
-    pub fn resolve_session_id(
-        &self,
-        explicit: Option<&str>,
-        meta_session: Option<&str>,
-    ) -> String {
+    pub fn resolve_session_id(&self, explicit: Option<&str>, meta_session: Option<&str>) -> String {
         if let Some(s) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
             return s.to_string();
         }
@@ -393,10 +390,14 @@ impl ContextStore {
     }
 
     /// Return the newest active source records for `session_id` (up to `limit`).
-    pub fn list_session_sources(&self, session_id: &str, limit: usize) -> Result<Vec<SourceRecord>> {
+    pub fn list_session_sources(
+        &self,
+        session_id: &str,
+        limit: usize,
+    ) -> Result<Vec<SourceRecord>> {
         let mut sources = self.read_all_sources()?;
         sources.retain(|s| s.session_id == session_id && !s.superseded);
-        sources.sort_by(|a, b| b.id.cmp(&a.id));
+        sources.sort_by_key(|b| std::cmp::Reverse(b.id));
         sources.truncate(limit);
         Ok(sources)
     }
@@ -412,8 +413,8 @@ impl ContextStore {
         if !path.exists() {
             return Ok(Vec::new());
         }
-        let raw = fs::read_to_string(&path)
-            .with_context(|| format!("read chunks {}", path.display()))?;
+        let raw =
+            fs::read_to_string(&path).with_context(|| format!("read chunks {}", path.display()))?;
         serde_json::from_str(&raw).with_context(|| format!("parse chunks {}", path.display()))
     }
 
@@ -630,7 +631,8 @@ impl ContextStore {
 
         // If a single source was requested and zero query terms match anywhere,
         // automatically fall back to ordered read-back so callers never hit a dead end.
-        let mut per_query_hits: Vec<Vec<(usize, f64, bool)>> = Vec::with_capacity(req.queries.len());
+        let mut per_query_hits: Vec<Vec<(usize, f64, bool)>> =
+            Vec::with_capacity(req.queries.len());
         let mut total_positive = 0usize;
         for q in req.queries {
             let scores = rank_texts_bm25(&texts, q, true);
@@ -639,7 +641,11 @@ impl ContextStore {
                 .enumerate()
                 .filter(|&(_, s)| s > 0.0)
                 .map(|(i, s)| {
-                    let boost = if candidates[i].same_session { 1.15 } else { 1.0 };
+                    let boost = if candidates[i].same_session {
+                        1.15
+                    } else {
+                        1.0
+                    };
                     let full = matches_all_query_terms(&texts[i], q);
                     (i, s * boost, full)
                 })
@@ -818,7 +824,11 @@ impl ContextStore {
                 }
             })
             .collect();
-        by_tool.sort_by(|a, b| b.saved_bytes.cmp(&a.saved_bytes).then_with(|| a.tool.cmp(&b.tool)));
+        by_tool.sort_by(|a, b| {
+            b.saved_bytes
+                .cmp(&a.saved_bytes)
+                .then_with(|| a.tool.cmp(&b.tool))
+        });
 
         let mut by_agent: Vec<AgentTotals> = agent_map
             .into_iter()
@@ -1073,11 +1083,7 @@ impl ContextStore {
     pub fn is_lost_bet(&self, session_id: &str, tool_key: &str) -> bool {
         self.read_meta_unlocked()
             .ok()
-            .and_then(|m| {
-                m.lost_bets
-                    .get(session_id)
-                    .map(|b| b.contains(tool_key))
-            })
+            .and_then(|m| m.lost_bets.get(session_id).map(|b| b.contains(tool_key)))
             .unwrap_or(false)
     }
 
@@ -1444,11 +1450,12 @@ impl ContextStore {
         if req.dedup_doc {
             // Check if the most recent active source with same (kind, label, worktree)
             // already holds identical chunk text.
-            if let Some(existing) = sources
-                .iter_mut()
-                .rev()
-                .find(|s| !s.superseded && s.kind == req.kind && s.label == req.label && s.worktree == req.worktree)
-            {
+            if let Some(existing) = sources.iter_mut().rev().find(|s| {
+                !s.superseded
+                    && s.kind == req.kind
+                    && s.label == req.label
+                    && s.worktree == req.worktree
+            }) {
                 if let Ok(prev_chunks) = self.load_chunks(existing.id) {
                     if prev_chunks == chunks {
                         existing.accessed_at_ms = now_ms;
@@ -1467,7 +1474,11 @@ impl ContextStore {
                 }
             }
             for s in &mut sources {
-                if !s.superseded && s.kind == req.kind && s.label == req.label && s.worktree == req.worktree {
+                if !s.superseded
+                    && s.kind == req.kind
+                    && s.label == req.label
+                    && s.worktree == req.worktree
+                {
                     s.superseded = true;
                 }
             }

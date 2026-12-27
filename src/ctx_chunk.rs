@@ -249,10 +249,7 @@ pub fn html_to_readable(html: &str) -> String {
             continue;
         }
 
-        let next_lt = normalized[i..]
-            .find('<')
-            .map(|off| i + off)
-            .unwrap_or(len);
+        let next_lt = normalized[i..].find('<').map(|off| i + off).unwrap_or(len);
         let segment = &normalized[i..next_lt];
         i = next_lt;
 
@@ -1173,7 +1170,9 @@ mod tests {
         let chunks = chunk_text(md, ChunkKind::Markdown, MAX_CHUNK_BYTES);
         assert!(chunks.len() >= 2);
         assert_eq!(chunks[0].title, "Top");
-        assert!(chunks.iter().any(|c| c.title == "Top > Sub" && c.text.contains("fn alpha()")));
+        assert!(chunks
+            .iter()
+            .any(|c| c.title == "Top > Sub" && c.text.contains("fn alpha()")));
     }
 
     #[test]

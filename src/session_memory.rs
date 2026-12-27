@@ -137,7 +137,11 @@ pub fn render_session_state(
                 }
                 let first_line = ev.body.lines().next().unwrap_or("error").trim();
                 let tool = ev.tool.as_deref().unwrap_or("tool");
-                let text = format!("err #{}: {tool} — {}", ev.seq, cap_utf8_bytes(first_line, 180));
+                let text = format!(
+                    "err #{}: {tool} — {}",
+                    ev.seq,
+                    cap_utf8_bytes(first_line, 180)
+                );
                 candidates.push(Candidate {
                     seq: ev.seq,
                     section: Section::OpenErrors,
@@ -176,7 +180,11 @@ pub fn render_session_state(
                 });
             }
             "index" => {
-                let label = ev.path.as_deref().or(ev.tool.as_deref()).unwrap_or("source");
+                let label = ev
+                    .path
+                    .as_deref()
+                    .or(ev.tool.as_deref())
+                    .unwrap_or("source");
                 candidates.push(Candidate {
                     seq: ev.seq,
                     section: Section::IndexedSources,
@@ -276,7 +284,10 @@ pub fn render_session_state(
     }
 
     // Append active session source handles while budget permits.
-    for src in sources.iter().filter(|s| !s.superseded && s.session_id == session_id) {
+    for src in sources
+        .iter()
+        .filter(|s| !s.superseded && s.session_id == session_id)
+    {
         let label = cap_utf8_bytes(&src.label, 48);
         let line = format!("source {}: {} ({} B)", src.handle, label, src.bytes_total);
         if used + line.len() + 1 > budget {
@@ -298,7 +309,8 @@ pub fn render_session_state(
                     next.push(q.clone());
                     more_line(&next, tool_prefix)
                 };
-                if candidate_more.len().saturating_sub(empty_more.len()) > budget.saturating_sub(used)
+                if candidate_more.len().saturating_sub(empty_more.len())
+                    > budget.saturating_sub(used)
                 {
                     break;
                 }
@@ -433,7 +445,15 @@ pub fn recall_for_prompt(
 mod tests {
     use super::*;
 
-    fn mk_event(seq: u64, kind: &str, ok: bool, key: Option<&str>, path: Option<&str>, body: &str, turn: u64) -> JournalEvent {
+    fn mk_event(
+        seq: u64,
+        kind: &str,
+        ok: bool,
+        key: Option<&str>,
+        path: Option<&str>,
+        body: &str,
+        turn: u64,
+    ) -> JournalEvent {
         JournalEvent {
             seq,
             session_id: "s-test".to_string(),
@@ -459,9 +479,25 @@ mod tests {
     fn render_state_filters_resolved_errors_and_respects_budget() {
         let mut events = vec![
             mk_event(1, "prompt", true, None, None, "fix build errors", 1),
-            mk_event(2, "toolerr", false, Some("cmd:test"), None, "old error resolved later", 1),
+            mk_event(
+                2,
+                "toolerr",
+                false,
+                Some("cmd:test"),
+                None,
+                "old error resolved later",
+                1,
+            ),
             mk_event(3, "cmd", true, Some("cmd:test"), None, "ok", 2),
-            mk_event(4, "toolerr", false, Some("cmd:lint"), None, "clippy error still open", 3),
+            mk_event(
+                4,
+                "toolerr",
+                false,
+                Some("cmd:lint"),
+                None,
+                "clippy error still open",
+                3,
+            ),
             mk_event(5, "edit", true, None, Some("src/lib.rs"), "updated", 3),
             mk_event(6, "prompt", true, None, None, "verify release build", 4),
         ];

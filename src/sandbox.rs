@@ -127,7 +127,7 @@ fn resolve_runtime(language: &str) -> Result<(PathBuf, bool, &'static str), Stri
         other => {
             if !other
                 .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, '_' | '-' | '.'))
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
             {
                 return Err(format!("unsupported sandbox language `{language}`"));
             }

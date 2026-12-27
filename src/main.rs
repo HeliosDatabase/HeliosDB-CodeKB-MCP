@@ -1214,7 +1214,9 @@ fn build_tools_list_array(
         return serde_json::from_str::<serde_json::Value>(&trimmed)
             .ok()
             .and_then(|v| v.get("result")?.get("tools")?.as_array().cloned())
-            .unwrap_or_else(|| discrete_tools::discrete_tools_descriptors_for_profile(codekb_only));
+            .unwrap_or_else(|| {
+                discrete_tools::discrete_tools_descriptors_for_profile(codekb_only)
+            });
     }
 
     let engine_resp = heliosdb_nano::mcp::rpc::handle_rpc_with_db(
@@ -1475,10 +1477,7 @@ fn resources_read_response(
                 .flatten()
                 .or_else(|| distill::build_kb_atlas(db).ok());
             match atlas {
-                Some(a) => Ok((
-                    "text/markdown",
-                    distill::render_agents_md_block(&a, label),
-                )),
+                Some(a) => Ok(("text/markdown", distill::render_agents_md_block(&a, label))),
                 None => Ok(("text/markdown", "KB atlas not available yet.".to_string())),
             }
         }

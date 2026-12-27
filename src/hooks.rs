@@ -20,9 +20,7 @@ use crate::ctx_chunk::{
     cap_utf8_bytes, chunk_text, select_chunks_budgeted, shape_digest, ChunkKind, OUTPUT_CAP_BYTES,
     REPLACE_CHUNK_BYTES, REPLACE_EXCERPT_BYTES, REPLACE_TRIGGER_BYTES,
 };
-use crate::ctx_store::{
-    ContextStore, NewJournalEvent, StoreSourceReq, HOOK_LOCK_TIMEOUT_MS,
-};
+use crate::ctx_store::{ContextStore, NewJournalEvent, StoreSourceReq, HOOK_LOCK_TIMEOUT_MS};
 use crate::session_memory;
 
 /// Supported coding-agent hook adapters.
@@ -267,20 +265,25 @@ fn decode_event(agent: HookAgent, raw: &JsonValue, tool_prefix: &str) -> Option<
     let tool_input = obj.get("tool_input").cloned().unwrap_or_else(|| json!({}));
 
     let tool_response = obj.get("tool_response").cloned();
-    let (result_text, result_bytes, mut is_error, mut keep_raw) = if kind == HookEventKind::PostToolUse {
-        if is_failure_event {
-            let err_txt = obj
-                .get("error")
-                .map(|v| v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string()))
-                .unwrap_or_default();
-            let b = err_txt.len();
-            (err_txt, b, true, true)
+    let (result_text, result_bytes, mut is_error, mut keep_raw) =
+        if kind == HookEventKind::PostToolUse {
+            if is_failure_event {
+                let err_txt = obj
+                    .get("error")
+                    .map(|v| {
+                        v.as_str()
+                            .map(str::to_string)
+                            .unwrap_or_else(|| v.to_string())
+                    })
+                    .unwrap_or_default();
+                let b = err_txt.len();
+                (err_txt, b, true, true)
+            } else {
+                extract_tool_response(agent, tool_response.as_ref())
+            }
         } else {
-            extract_tool_response(agent, tool_response.as_ref())
-        }
-    } else {
-        (String::new(), 0, false, false)
-    };
+            (String::new(), 0, false, false)
+        };
     if is_failure_event {
         is_error = true;
         keep_raw = true;
@@ -358,8 +361,7 @@ fn extract_tool_response(
                 .get("is_error")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false)
-                || (agent == HookAgent::Gemini
-                    && obj.get("error").is_some_and(|e| !e.is_null()));
+                || (agent == HookAgent::Gemini && obj.get("error").is_some_and(|e| !e.is_null()));
 
             // Gemini `{ llmContent, returnDisplay, error? }`
             if agent == HookAgent::Gemini {
@@ -419,7 +421,9 @@ fn extract_tool_response(
 
             // Claude Grep `{ mode: "content"|"count", content }`
             if let Some(mode) = obj.get("mode").and_then(|v| v.as_str()) {
-                if (mode == "content" || mode == "count") && obj.get("content").is_some_and(|v| v.is_string()) {
+                if (mode == "content" || mode == "count")
+                    && obj.get("content").is_some_and(|v| v.is_string())
+                {
                     let s = obj["content"].as_str().unwrap_or("");
                     return (s.to_string(), s.len(), is_err, false);
                 }
@@ -450,19 +454,19 @@ fn extract_tool_response(
 // Lifecycle handlers
 // ---------------------------------------------------------------------------
 
-fn handle_session_start(
-    ev: &CanonicalEvent,
-    store: &ContextStore,
-    tool_prefix: &str,
-) -> Decision {
+fn handle_session_start(ev: &CanonicalEvent, store: &ContextStore, tool_prefix: &str) -> Decision {
     if !ev.session_id.is_empty() {
         store.set_active_session(&ev.session_id);
     }
 
     if ev.source.as_deref() == Some("compact") {
         let _ = store.mark_compacted(&ev.session_id);
-        let events = store.read_session_events(&ev.session_id).unwrap_or_default();
-        let sources = store.list_session_sources(&ev.session_id, 20).unwrap_or_default();
+        let events = store
+            .read_session_events(&ev.session_id)
+            .unwrap_or_default();
+        let sources = store
+            .list_session_sources(&ev.session_id, 20)
+            .unwrap_or_default();
         let max_seq = events.iter().map(|e| e.seq).max().unwrap_or(0);
         let hint_key = format!("compact_state:{}:{max_seq}", ev.session_id);
         if !store.check_and_mark_hint(&hint_key) {
@@ -533,8 +537,12 @@ fn handle_user_prompt(
 
     // Pending compaction delivery (Gemini PreCompress -> next BeforeAgent).
     if store.take_pending_compact(&ev.session_id) {
-        let events = store.read_session_events(&ev.session_id).unwrap_or_default();
-        let sources = store.list_session_sources(&ev.session_id, 20).unwrap_or_default();
+        let events = store
+            .read_session_events(&ev.session_id)
+            .unwrap_or_default();
+        let sources = store
+            .list_session_sources(&ev.session_id, 20)
+            .unwrap_or_default();
         let turn = events.iter().map(|e| e.turn).max().unwrap_or(0);
         let block = session_memory::render_session_state(
             &ev.session_id,
@@ -676,7 +684,10 @@ fn handle_post_tool_use(
     let can_replace = ev.agent.supports_replace()
         && !ev.keep_raw
         && ev.result_bytes > REPLACE_TRIGGER_BYTES
-        && !(is_read && read_path.as_deref().is_some_and(|p| is_agent_own_file(Path::new(p))))
+        && !(is_read
+            && read_path
+                .as_deref()
+                .is_some_and(|p| is_agent_own_file(Path::new(p))))
         && !is_read_skill_tool(&ev.tool_name);
 
     let bet_key = if is_read {
@@ -747,11 +758,12 @@ fn handle_post_tool_use(
         format!("{intent} {last_prompt}")
     };
 
-    let excerpt = if let Some(digest) = shape_digest(&ev.result_text, &rank_query, REPLACE_EXCERPT_BYTES) {
+    let excerpt = if let Some(digest) =
+        shape_digest(&ev.result_text, &rank_query, REPLACE_EXCERPT_BYTES)
+    {
         digest
     } else {
-        let (picked, _) =
-            select_chunks_budgeted(&chunks, &rank_query, REPLACE_EXCERPT_BYTES, None);
+        let (picked, _) = select_chunks_budgeted(&chunks, &rank_query, REPLACE_EXCERPT_BYTES, None);
         picked
     };
 
@@ -779,7 +791,10 @@ fn journal_post_tool(
 ) {
     let kind = if ev.is_error {
         "toolerr"
-    } else if matches!(ev.canonical_tool.as_str(), "Write" | "Edit" | "NotebookEdit" | "apply_patch") {
+    } else if matches!(
+        ev.canonical_tool.as_str(),
+        "Write" | "Edit" | "NotebookEdit" | "apply_patch"
+    ) {
         "edit"
     } else if ev.canonical_tool == "Bash" {
         "cmd"
@@ -921,10 +936,7 @@ fn rebuild_claude_updated_output(ev: &CanonicalEvent, output: &str) -> JsonValue
         return JsonValue::String(output.to_string());
     };
     if ev.canonical_tool == "Bash" {
-        let mut obj = orig
-            .as_object()
-            .cloned()
-            .unwrap_or_default();
+        let mut obj = orig.as_object().cloned().unwrap_or_default();
         obj.remove("persistedOutputPath");
         obj.remove("persistedOutputSize");
         obj.entry("interrupted".to_string())
@@ -945,7 +957,11 @@ fn rebuild_claude_updated_output(ev: &CanonicalEvent, output: &str) -> JsonValue
             }
             return JsonValue::Object(cloned);
         }
-        if obj.get("mode").and_then(|v| v.as_str()).is_some_and(|m| m == "content" || m == "count") {
+        if obj
+            .get("mode")
+            .and_then(|v| v.as_str())
+            .is_some_and(|m| m == "content" || m == "count")
+        {
             let mut cloned = obj.clone();
             cloned.insert("content".to_string(), JsonValue::String(output.to_string()));
             return JsonValue::Object(cloned);
@@ -1078,23 +1094,24 @@ fn detect_unbounded_file_dump(cmd: &str, cwd: &Path) -> Option<(String, u64)> {
     }
     let prog = parts[0].rsplit('/').next().unwrap_or(parts[0]);
     let target = match prog {
-        "cat" => parts.iter().skip(1).copied().find(|a| !a.starts_with('-'))?,
+        "cat" => parts
+            .iter()
+            .skip(1)
+            .copied()
+            .find(|a| !a.starts_with('-'))?,
         "head" | "tail" => {
-            if parts
+            if parts.iter().any(|a| {
+                *a == "-n" || *a == "--lines" || a.starts_with("-n") || a.starts_with("--lines=")
+            }) {
+                return None;
+            }
+            parts
                 .iter()
-                .any(|a| *a == "-n" || *a == "--lines" || a.starts_with("-n") || a.starts_with("--lines="))
-            {
-                return None;
-            }
-            parts.iter().skip(1).copied().find(|a| !a.starts_with('-'))?
+                .skip(1)
+                .copied()
+                .find(|a| !a.starts_with('-'))?
         }
-        "jq" => {
-            if parts.len() >= 3 && parts[1] == "." {
-                parts[2]
-            } else {
-                return None;
-            }
-        }
+        "jq" if parts.len() >= 3 && parts[1] == "." => parts[2],
         _ => return None,
     };
     let abs = if Path::new(target).is_absolute() {
@@ -1111,7 +1128,8 @@ fn detect_unbounded_file_dump(cmd: &str, cwd: &Path) -> Option<(String, u64)> {
 }
 
 fn detect_noisy_command(cmd: &str) -> Option<&'static str> {
-    if cmd.contains('|') && (cmd.contains("head ") || cmd.contains("tail ") || cmd.contains("wc ")) {
+    if cmd.contains('|') && (cmd.contains("head ") || cmd.contains("tail ") || cmd.contains("wc "))
+    {
         return None;
     }
     let lc = cmd.to_ascii_lowercase();
@@ -1152,7 +1170,14 @@ fn build_hook_label(ev: &CanonicalEvent) -> String {
 }
 
 fn build_intent_hint(ev: &CanonicalEvent) -> String {
-    for key in ["description", "command", "file_path", "path", "pattern", "url"] {
+    for key in [
+        "description",
+        "command",
+        "file_path",
+        "path",
+        "pattern",
+        "url",
+    ] {
         if let Some(s) = ev.tool_input.get(key).and_then(|v| v.as_str()) {
             if !s.trim().is_empty() {
                 return s.trim().to_string();
@@ -1222,7 +1247,11 @@ mod tests {
             "tool_input": { "command": "npm test" },
             "tool_response": { "llmContent": big }
         });
-        let out = handle_hook_json(HookAgent::Gemini, &payload.to_string(), "mcp_heliosdb-codekb_");
+        let out = handle_hook_json(
+            HookAgent::Gemini,
+            &payload.to_string(),
+            "mcp_heliosdb-codekb_",
+        );
         let resp: JsonValue = serde_json::from_str(&out).unwrap();
         assert_eq!(resp["decision"], "deny");
         assert!(resp["reason"].as_str().unwrap().contains("Tool succeeded"));
@@ -1236,7 +1265,12 @@ mod tests {
             "session_id": "cx-1",
             "cwd": td.path().to_string_lossy()
         });
-        assert!(handle_hook_json(HookAgent::Codex, &stop.to_string(), "mcp__heliosdb_codekb__").is_empty());
+        assert!(handle_hook_json(
+            HookAgent::Codex,
+            &stop.to_string(),
+            "mcp__heliosdb_codekb__"
+        )
+        .is_empty());
 
         let build = json!({
             "hook_event_name": "PreToolUse",
@@ -1245,7 +1279,11 @@ mod tests {
             "tool_name": "Bash",
             "tool_input": { "command": "cargo test --workspace" }
         });
-        let out = handle_hook_json(HookAgent::Codex, &build.to_string(), "mcp__heliosdb_codekb__");
+        let out = handle_hook_json(
+            HookAgent::Codex,
+            &build.to_string(),
+            "mcp__heliosdb_codekb__",
+        );
         let resp: JsonValue = serde_json::from_str(&out).unwrap();
         assert_eq!(resp["hookSpecificOutput"]["permissionDecision"], "deny");
         assert!(resp["hookSpecificOutput"]["permissionDecisionReason"]

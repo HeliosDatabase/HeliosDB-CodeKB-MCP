@@ -163,7 +163,14 @@ pub fn run_setup(opts: &SetupOptions) -> Result<SetupReport> {
     let mut outcomes = Vec::new();
     for agent in targets {
         let outcome = if opts.remove {
-            remove_agent(agent, &home, &source, opts.dry_run, backup_dir.as_deref(), &mut manifest)
+            remove_agent(
+                agent,
+                &home,
+                &source,
+                opts.dry_run,
+                backup_dir.as_deref(),
+                &mut manifest,
+            )
         } else {
             configure_agent(
                 agent,
@@ -202,8 +209,8 @@ pub fn print_setup_report(report: &SetupReport) {
     };
     println!("heliosdb-codekb-mcp setup [{mode_note}]");
     println!(
-        "{:<13} {:<10} {:<10} {:<10} {}",
-        "Agent", "MCP", "Hooks", "Latency", "Status"
+        "{:<13} {:<10} {:<10} {:<10} Status",
+        "Agent", "MCP", "Hooks", "Latency"
     );
     println!("{}", "-".repeat(56));
     for a in &report.agents {
@@ -240,7 +247,8 @@ pub fn inspect_agents_for_doctor(source: Option<&Path>) -> Vec<AgentDoctorStatus
                     .as_deref()
                     .is_some_and(|p| json_has_mcp_entry(p, "mcpServers", MCP_KEY))
                     || json_has_mcp_entry(&home.join(".claude.json"), "mcpServers", MCP_KEY);
-                let hooks_ok = json_has_hook_marker(&home.join(".claude/settings.json"), "claude-code");
+                let hooks_ok =
+                    json_has_hook_marker(&home.join(".claude/settings.json"), "claude-code");
                 (installed, mcp_ok, hooks_ok, None)
             }
             SetupAgent::Codex => {
@@ -328,16 +336,27 @@ fn configure_agent(
         })
     };
 
-    let res: Result<()> = match agent {
+    let res: Result<()> = (|| match agent {
         SetupAgent::ClaudeCode => {
             let mcp_path = source.join(".mcp.json");
-            let r = merge_json_mcp_entry(&mcp_path, "mcpServers", MCP_KEY, mcp_json_entry, dry_run, backup_dir, manifest);
+            let r = merge_json_mcp_entry(
+                &mcp_path,
+                "mcpServers",
+                MCP_KEY,
+                mcp_json_entry,
+                dry_run,
+                backup_dir,
+                manifest,
+            );
             if r.is_ok() {
                 files_touched.push(mcp_path.display().to_string());
             }
             if r.is_ok() && install_hooks {
                 let settings_path = home.join(".claude/settings.json");
-                let hook_cmd = format!("{} hook --agent claude-code", shell_quote(&exe.to_string_lossy()));
+                let hook_cmd = format!(
+                    "{} hook --agent claude-code",
+                    shell_quote(&exe.to_string_lossy())
+                );
                 merge_json_hooks(
                     &settings_path,
                     "claude-code",
@@ -359,11 +378,20 @@ fn configure_agent(
         }
         SetupAgent::Codex => {
             let config_path = home.join(".codex/config.toml");
-            upsert_codex_toml_mcp(&config_path, exe, source, http_url, dry_run, backup_dir, manifest)?;
+            upsert_codex_toml_mcp(
+                &config_path,
+                exe,
+                source,
+                http_url,
+                dry_run,
+                backup_dir,
+                manifest,
+            )?;
             files_touched.push(config_path.display().to_string());
             if install_hooks {
                 let hooks_path = home.join(".codex/hooks.json");
-                let hook_cmd = format!("{} hook --agent codex", shell_quote(&exe.to_string_lossy()));
+                let hook_cmd =
+                    format!("{} hook --agent codex", shell_quote(&exe.to_string_lossy()));
                 merge_json_hooks(
                     &hooks_path,
                     "codex",
@@ -385,10 +413,21 @@ fn configure_agent(
         }
         SetupAgent::Gemini => {
             let settings_path = home.join(".gemini/settings.json");
-            merge_json_mcp_entry(&settings_path, "mcpServers", MCP_KEY, mcp_json_entry, dry_run, backup_dir, manifest)?;
+            merge_json_mcp_entry(
+                &settings_path,
+                "mcpServers",
+                MCP_KEY,
+                mcp_json_entry,
+                dry_run,
+                backup_dir,
+                manifest,
+            )?;
             files_touched.push(settings_path.display().to_string());
             if install_hooks {
-                let hook_cmd = format!("{} hook --agent gemini", shell_quote(&exe.to_string_lossy()));
+                let hook_cmd = format!(
+                    "{} hook --agent gemini",
+                    shell_quote(&exe.to_string_lossy())
+                );
                 merge_json_hooks(
                     &settings_path,
                     "gemini",
@@ -414,17 +453,33 @@ fn configure_agent(
         }
         SetupAgent::Cursor => {
             let mcp_path = source.join(".cursor/mcp.json");
-            merge_json_mcp_entry(&mcp_path, "mcpServers", MCP_KEY, mcp_json_entry, dry_run, backup_dir, manifest)?;
+            merge_json_mcp_entry(
+                &mcp_path,
+                "mcpServers",
+                MCP_KEY,
+                mcp_json_entry,
+                dry_run,
+                backup_dir,
+                manifest,
+            )?;
             files_touched.push(mcp_path.display().to_string());
             Ok(())
         }
         SetupAgent::VsCode => {
             let mcp_path = source.join(".vscode/mcp.json");
-            merge_json_mcp_entry(&mcp_path, "servers", MCP_KEY, mcp_json_entry, dry_run, backup_dir, manifest)?;
+            merge_json_mcp_entry(
+                &mcp_path,
+                "servers",
+                MCP_KEY,
+                mcp_json_entry,
+                dry_run,
+                backup_dir,
+                manifest,
+            )?;
             files_touched.push(mcp_path.display().to_string());
             Ok(())
         }
-    };
+    })();
 
     let mut status = "PASS".to_string();
     let mut hook_latency_ms = None;
@@ -470,10 +525,17 @@ fn remove_agent(
     let mut files_touched = Vec::new();
     let mut notes = Vec::new();
 
-    let res: Result<()> = match agent {
+    let res: Result<()> = (|| match agent {
         SetupAgent::ClaudeCode => {
             let mcp_path = source.join(".mcp.json");
-            if remove_json_mcp_entry(&mcp_path, "mcpServers", MCP_KEY, dry_run, backup_dir, manifest)? {
+            if remove_json_mcp_entry(
+                &mcp_path,
+                "mcpServers",
+                MCP_KEY,
+                dry_run,
+                backup_dir,
+                manifest,
+            )? {
                 files_touched.push(mcp_path.display().to_string());
             }
             let settings_path = home.join(".claude/settings.json");
@@ -495,7 +557,14 @@ fn remove_agent(
         }
         SetupAgent::Gemini => {
             let settings_path = home.join(".gemini/settings.json");
-            let m = remove_json_mcp_entry(&settings_path, "mcpServers", MCP_KEY, dry_run, backup_dir, manifest)?;
+            let m = remove_json_mcp_entry(
+                &settings_path,
+                "mcpServers",
+                MCP_KEY,
+                dry_run,
+                backup_dir,
+                manifest,
+            )?;
             let h = remove_json_hooks(&settings_path, "gemini", dry_run, backup_dir, manifest)?;
             if m || h {
                 files_touched.push(settings_path.display().to_string());
@@ -504,19 +573,27 @@ fn remove_agent(
         }
         SetupAgent::Cursor => {
             let mcp_path = source.join(".cursor/mcp.json");
-            if remove_json_mcp_entry(&mcp_path, "mcpServers", MCP_KEY, dry_run, backup_dir, manifest)? {
+            if remove_json_mcp_entry(
+                &mcp_path,
+                "mcpServers",
+                MCP_KEY,
+                dry_run,
+                backup_dir,
+                manifest,
+            )? {
                 files_touched.push(mcp_path.display().to_string());
             }
             Ok(())
         }
         SetupAgent::VsCode => {
             let mcp_path = source.join(".vscode/mcp.json");
-            if remove_json_mcp_entry(&mcp_path, "servers", MCP_KEY, dry_run, backup_dir, manifest)? {
+            if remove_json_mcp_entry(&mcp_path, "servers", MCP_KEY, dry_run, backup_dir, manifest)?
+            {
                 files_touched.push(mcp_path.display().to_string());
             }
             Ok(())
         }
-    };
+    })();
 
     let status = if let Err(e) = res {
         notes.push(e.to_string());
@@ -529,9 +606,18 @@ fn remove_agent(
 
     AgentSetupOutcome {
         agent: agent.as_str().to_string(),
-        mcp_status: if files_touched.is_empty() { "none" } else { "removed" }.to_string(),
+        mcp_status: if files_touched.is_empty() {
+            "none"
+        } else {
+            "removed"
+        }
+        .to_string(),
         hooks_status: if agent.hook_agent_id().is_some() {
-            if files_touched.is_empty() { "none" } else { "removed" }
+            if files_touched.is_empty() {
+                "none"
+            } else {
+                "removed"
+            }
         } else {
             "n/a"
         }
@@ -561,11 +647,20 @@ fn merge_json_mcp_entry(
         .entry(container_key.to_string())
         .or_insert_with(|| json!({}));
     let Some(map) = servers.as_object_mut() else {
-        anyhow::bail!("`{}` in {} is not a JSON object", container_key, path.display());
+        anyhow::bail!(
+            "`{}` in {} is not a JSON object",
+            container_key,
+            path.display()
+        );
     };
     map.insert(server_key.to_string(), entry);
     if !dry_run {
-        backup_and_write(path, &serde_json::to_string_pretty(&JsonValue::Object(doc))?, backup_dir, manifest)?;
+        backup_and_write(
+            path,
+            &serde_json::to_string_pretty(&JsonValue::Object(doc))?,
+            backup_dir,
+            manifest,
+        )?;
     }
     Ok(())
 }
@@ -588,7 +683,12 @@ fn remove_json_mcp_entry(
         .and_then(|m| m.remove(server_key))
         .is_some();
     if removed && !dry_run {
-        backup_and_write(path, &serde_json::to_string_pretty(&JsonValue::Object(doc))?, backup_dir, manifest)?;
+        backup_and_write(
+            path,
+            &serde_json::to_string_pretty(&JsonValue::Object(doc))?,
+            backup_dir,
+            manifest,
+        )?;
     }
     Ok(removed)
 }
@@ -636,7 +736,12 @@ fn merge_json_hooks(
     }
 
     if !dry_run {
-        backup_and_write(path, &serde_json::to_string_pretty(&JsonValue::Object(doc))?, backup_dir, manifest)?;
+        backup_and_write(
+            path,
+            &serde_json::to_string_pretty(&JsonValue::Object(doc))?,
+            backup_dir,
+            manifest,
+        )?;
     }
     Ok(())
 }
@@ -676,7 +781,12 @@ fn remove_json_hooks(
     }
 
     if changed && !dry_run {
-        backup_and_write(path, &serde_json::to_string_pretty(&JsonValue::Object(doc))?, backup_dir, manifest)?;
+        backup_and_write(
+            path,
+            &serde_json::to_string_pretty(&JsonValue::Object(doc))?,
+            backup_dir,
+            manifest,
+        )?;
     }
     Ok(changed)
 }
@@ -960,7 +1070,7 @@ fn resolve_backup_root() -> Result<PathBuf> {
 
 fn shell_quote(s: &str) -> String {
     if s.bytes()
-        .all(|b| b.is_ascii_alphanumeric() || matches!(b, '/' | '.' | '-' | '_' | ':'))
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'-' | b'_' | b':'))
     {
         s.to_string()
     } else {
