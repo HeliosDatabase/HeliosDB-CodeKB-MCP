@@ -4,6 +4,24 @@ Format roughly follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 versions track [Semantic Versioning](https://semver.org/spec/v2.0.0.html) on the
 plugin's CLI + MCP-tool contract, NOT on the embedded engine version.
 
+## [0.5.0] — 2026-12-27
+
+Clean-room Context Mode integration combined with CodeKB's existing HeliosDB-Nano
+`5.3.1` code/docs graph, LSP, frontmatter, artifact fan-out, drift detection,
+and zero-copy Git worktree CoW branch views.
+
+### Added
+- **Lossless chunking & concurrent per-project Context Store (`src/ctx_chunk.rs`, `src/ctx_store.rs`):** File-backed JSONL + atomic snapshot store under `${HELIOS_CONTEXT_DIR:-$XDG_DATA_HOME/heliosdb-codekb-mcp/context}/<sha256_16>/` keyed by Git common repo root so linked worktrees share context with zero RocksDB lock contention against `serve`. Includes `flock(2)` advisory locking with lock-free `pending/` spooling for hooks, Markdown heading/fence-aware chunking, pure-Rust HTML-to-readable-Markdown conversion, identifier-aware BM25 ranking with IDF/substring/trigram fallback (powered by `heliosdb_nano::search::Bm25Index`), JSON-array structured row search, ordered byte-offset read-back, chronological timeline mode, adaptive lost-bet tracking, and pure-Rust FIPS 180-4 SHA-256 (zero new Cargo dependencies).
+- **Workspace-confined Sandbox, Batch Runner & SSRF-safe URL Fetcher (`src/sandbox.rs`):**
+  - `run_sandbox`: executes `shell`, `python`, `javascript`, `typescript`, `ruby`, `perl`, `awk`, or `jq` in the canonical workspace with credential env-var stripping (`API_KEY`, `TOKEN`, `SECRET`, `PASSWORD`, cloud/LLM prefixes), `CODEKB_FILE`/`CTX_FILE` path confinement, process-group timeout termination, and automatic lossless indexing of outputs `> 16 KiB` into `<= 4 KiB` BM25 previews plus a `search_context` handle.
+  - `batch_execute`: runs ordered shell commands under one shared deadline, indexes combined output losslessly, and answers multiple queries with cross-query deduplication.
+  - `safe_fetch_url`: blocks loopback, private, link-local, unspecified, CGNAT, and multicast IPs across up to 5 redirect hops, with DNS-pinned `curl --resolve` for HTTPS.
+- **Priority-decayed Compaction Memory (`src/session_memory.rs`):** Deterministic `<codekb_session_state>` renderer strictly `<= 2,048 B` that pins the latest prompt, drops resolved errors, deduplicates edits by path, scores candidates by priority × exponential turn decay × section diversity, converts oversized entries into `resume_session(seq: N)` pointers without mid-line cuts, and runs post-compaction `<codekb_recall>` (`<= 1,024 B`) on subsequent prompts.
+- **6 New MCP `2026-07-28` Discrete Tools (16 default) & 4 MCP Resources:** Added `run_sandbox`, `batch_execute`, `index_content`, `search_context`, `resume_session`, and `get_context_stats` with strict JSON Schema 2020-12 `inputSchema`/`outputSchema` and Glama-hygiene annotations (bypassing `WRAPPER_CACHE` so live hook writes are always visible). Added `--profile codekb` to advertise only the original 10 static CodeKB tools. Added `resources/list` and `resources/read` serving `helios://atlas`, `helios://doc-drift`, `helios://session-state`, and `helios://context-stats`. Also exposed all 6 context actions through `--legacy-compact-tool` (`helios(action, args)`).
+- **Native Rust Agent Lifecycle Hooks (`src/hooks.rs`):** Zero-RocksDB-lock, fail-open `heliosdb-codekb-mcp hook --agent <claude-code|codex|gemini>` supporting `SessionStart`, `UserPromptSubmit`/`BeforeAgent`, `PreToolUse`/`BeforeTool`, `PostToolUse`/`AfterTool`, `PostToolUseFailure`, `PreCompact`/`PreCompress`, and `Stop`. Steers large code/doc reads to CodeKB tools first, large data/log reads and `WebFetch` to sandbox/indexer, preserves host-native `updatedToolOutput` schemas, and tracks adaptive lost bets.
+- **Multi-agent `setup`, `context` CLI & enhanced `doctor` (`src/setup.rs`, `src/main.rs`):** Added `setup` (`--agents`, `--source`, `--http-url`, `--no-hooks`, `--dry-run`, `--remove`, timestamped backup manifests, surgical JSON/TOML edits preserving existing user entries, live hook smoke check), `context {stats|search|resume|purge}`, and `doctor --json` reporting installed agent MCP/hook registration, Gemini `tools.enableHooks` checks, and live context-store telemetry.
+- **Tests & Clean-room Benchmark:** Added `tests/v050_context_mode.rs`, extended `tests/tool_surface_profile.rs` (16 discrete tools, `codekb` profile, MCP resources), added deterministic 12-workload benchmark `bench/v050_context_savings.py`, and documented full results in [`docs/V0.5.0_REPORT.md`](./docs/V0.5.0_REPORT.md).
+
 ## [0.4.1] — 2026-12-23
 
 ### Added

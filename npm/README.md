@@ -1,9 +1,9 @@
 # `@heliosdb/codekb-mcp`
 
-Wrapper package for the prebuilt [`heliosdb-codekb-mcp`](https://github.com/HeliosDatabase/HeliosDB-CodeKB-MCP) binary (`v0.4.1`, embedded `heliosdb-nano 5.3.1`).
+Wrapper package for the prebuilt [`heliosdb-codekb-mcp`](https://github.com/HeliosDatabase/HeliosDB-CodeKB-MCP) binary (`v0.5.0`, embedded `heliosdb-nano 5.3.1`).
 
 - Uses platform `optionalDependencies` with **zero `postinstall` scripts** (`--ignore-scripts` compatible).
-- Supports MCP `2026-07-28` with automatic surface-aware `initialize.instructions` and exposes **10 discrete `verb_noun` `snake_case` tools** by default (or pass `--legacy-compact-tool` for `helios(action, args)` with `ask`, `atlas`, `doc_lookup`, `doc_drift`, `symbol_card`, and `git_summary`).
+- Supports MCP `2026-07-28` with automatic surface-aware `initialize.instructions`, **4 MCP resources** (`helios://atlas`, `helios://doc-drift`, `helios://session-state`, `helios://context-stats`), and exposes **16 discrete `verb_noun` `snake_case` tools** by default (10 CodeKB + 6 Context Mode; pass `--profile codekb` for the original 10 tools or `--legacy-compact-tool` for `helios(action, args)`).
 
 ```bash
 # Index a repo (add --embed-model multilingual-e5-small for non-English docs)

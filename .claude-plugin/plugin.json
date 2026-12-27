@@ -1,7 +1,7 @@
 {
   "name": "heliosdb-codekb",
-  "description": "Token-saving code+docs KB for Claude Code (HeliosDB-Nano 5.3.1). MCP 2026-07-28 discrete tools, hybrid search, GraphRAG, AST/LSP, inherited YAML frontmatter doc_meta, operational Artifact fan-out, KB atlas, doc_drift, and zero-copy Git worktree CoW branches.",
-  "version": "0.4.1",
+  "description": "Token-saving code+docs KB + Context Mode for coding agents (HeliosDB-Nano 5.3.1). MCP 2026-07-28 16 discrete tools (or --profile codekb for 10), 4 MCP resources, workspace-confined sandbox, lossless BM25 context store, compaction memory, native Rust lifecycle hooks, and multi-agent setup/doctor.",
+  "version": "0.5.0",
   "author": {
     "name": "Dimensigon"
   },
