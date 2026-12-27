@@ -32,6 +32,8 @@ use heliosdb_nano::EmbeddedDatabase;
 mod artifacts;
 mod checkpoint;
 mod config;
+mod ctx_chunk;
+mod ctx_store;
 mod discrete_tools;
 mod distill;
 mod doc_search;
@@ -43,8 +45,10 @@ mod kb;
 mod linker;
 mod mcp_trim;
 mod quality;
+mod sandbox;
 #[cfg(feature = "wrappers-semantic")]
 mod semantic_index;
+mod session_memory;
 mod tool_meta;
 mod wrappers;
 
@@ -480,7 +484,7 @@ enum ConfigAction {
     Path,
     /// Set serve defaults persisted in the user-level config TOML.
     SetServe {
-        #[arg(long, value_parser = ["discrete", "minimal", "standard", "full"])]
+        #[arg(long, value_parser = ["discrete", "codekb", "minimal", "standard", "full"])]
         profile: Option<String>,
         #[arg(long, value_name = "MODE")]
         strip_tool_descriptions: Option<String>,
@@ -1035,6 +1039,8 @@ impl GatewayCfg {
             "legacy-compact".to_string()
         } else if self.profile == mcp_trim::Profile::Discrete {
             "discrete".to_string()
+        } else if self.profile == mcp_trim::Profile::Codekb {
+            "codekb".to_string()
         } else {
             format!("profile:{}", self.profile.as_str())
         }
@@ -1048,12 +1054,16 @@ fn build_tools_list_array(
     if cfg.mega_tool {
         return vec![wrappers::mega_tool_descriptor()];
     }
-    if cfg.profile == mcp_trim::Profile::Discrete {
+    if matches!(
+        cfg.profile,
+        mcp_trim::Profile::Discrete | mcp_trim::Profile::Codekb
+    ) {
+        let codekb_only = cfg.profile == mcp_trim::Profile::Codekb;
         let raw_list = serde_json::json!({
             "jsonrpc": "2.0",
             "id": 0,
             "result": {
-                "tools": discrete_tools::discrete_tools_descriptors()
+                "tools": discrete_tools::discrete_tools_descriptors_for_profile(codekb_only)
             }
         });
         let trimmed = mcp_trim::trim_tools_list_wire(
@@ -1064,7 +1074,7 @@ fn build_tools_list_array(
         return serde_json::from_str::<serde_json::Value>(&trimmed)
             .ok()
             .and_then(|v| v.get("result")?.get("tools")?.as_array().cloned())
-            .unwrap_or_else(discrete_tools::discrete_tools_descriptors);
+            .unwrap_or_else(|| discrete_tools::discrete_tools_descriptors_for_profile(codekb_only));
     }
 
     let engine_resp = heliosdb_nano::mcp::rpc::handle_rpc_with_db(
@@ -1103,7 +1113,13 @@ fn apply_gateway_rewrite(json: &str, method: &str, cfg: &GatewayCfg) -> String {
             let listed = serde_json::to_string(&parsed).unwrap_or_else(|_| json.to_string());
             tool_meta::enrich_tools_list_wire(&listed)
         }
-        "tools/list" if cfg.profile == mcp_trim::Profile::Discrete => {
+        "tools/list"
+            if matches!(
+                cfg.profile,
+                mcp_trim::Profile::Discrete | mcp_trim::Profile::Codekb
+            ) =>
+        {
+            let codekb_only = cfg.profile == mcp_trim::Profile::Codekb;
             let mut parsed: serde_json::Value = match serde_json::from_str(json) {
                 Ok(v) => v,
                 Err(_) => return json.to_string(),
@@ -1111,7 +1127,9 @@ fn apply_gateway_rewrite(json: &str, method: &str, cfg: &GatewayCfg) -> String {
             if let Some(result) = parsed.get_mut("result").and_then(|r| r.as_object_mut()) {
                 result.insert(
                     "tools".to_string(),
-                    serde_json::Value::Array(discrete_tools::discrete_tools_descriptors()),
+                    serde_json::Value::Array(
+                        discrete_tools::discrete_tools_descriptors_for_profile(codekb_only),
+                    ),
                 );
             }
             let listed = serde_json::to_string(&parsed).unwrap_or_else(|_| json.to_string());
@@ -1234,11 +1252,171 @@ fn stamp_mcp_2026_metadata(
 
 fn server_instructions(cfg: &GatewayCfg) -> &'static str {
     if cfg.mega_tool {
-        "HeliosDB CodeKB MCP server (legacy compact tool surface). Call `helios(action, args)` for indexed code+docs retrieval and analysis. Key actions: `ask` (hybrid router with `max_chunks_per_doc`), `atlas` (PageRank hubs and artifacts), `doc_lookup` (`content_mode`: `none`|`frontmatter`|`excerpt`|`full`, `line_range`, inherited YAML `doc_meta`), `doc_drift` (stale docs referencing changed code/scripts), `symbol_card`, `semantic_filter`, `git_summary` (`branch_a`/`branch_b` or commits), `branch_list`, `branch_diff`, and `list_actions` for full schemas."
+        "HeliosDB CodeKB MCP server (legacy compact tool surface). Call `helios(action, args)` for indexed code+docs retrieval and Context Mode execution. CodeKB actions: `ask`, `atlas`, `doc_lookup`, `doc_drift`, `symbol_card`, `semantic_filter`, `git_summary`, `branch_list`, `branch_diff`. Context actions: `run_sandbox`, `batch_execute`, `index_content`, `search_context`, `resume_session`, `get_context_stats`. Call `list_actions` for full schemas."
+    } else if cfg.profile == mcp_trim::Profile::Codekb {
+        "HeliosDB CodeKB MCP server (codekb 10-tool surface, MCP 2026-07-28). `lookup_file_or_doc` supports `content_mode` (`frontmatter`|`excerpt`|`metadata_only`|`full`) and `line_range` with inherited YAML `doc_meta`. `search_graph_context` supports `max_chunks_per_doc` and cross-modal edges. Read, diff, and refresh tools accept `branch` for zero-copy Git worktree CoW branches. Resources: `helios://atlas`, `helios://doc-drift`."
     } else if cfg.profile == mcp_trim::Profile::Discrete {
-        "HeliosDB CodeKB MCP server (default 10 discrete tools, MCP 2026-07-28). `lookup_file_or_doc` supports `content_mode` (`frontmatter`|`excerpt`|`metadata_only`|`full`) and `line_range` with inherited YAML frontmatter `doc_meta`. `search_graph_context` supports `max_chunks_per_doc` and cross-modal edges (`MENTIONS`, `REFERENCES_ARTIFACT`, `DOC_LINKS_TO`, `CALLS`, `PART_OF`). Read, diff, and refresh tools accept `branch` for zero-copy Git worktree CoW branches. `diff_ast` compares `branch_a`/`branch_b` or `commit_a`/`commit_b`; `get_kb_status` reports indexed counts and branches. For `helios_ask`, `helios_atlas`, and `helios_doc_drift`, start with `--legacy-compact-tool` or `--profile standard`. CLI helpers: `emit-agents-md`, `drift`, and `doctor --hygiene`."
+        "HeliosDB CodeKB MCP server (default 16 discrete tools, MCP 2026-07-28). CodeKB tools (`search_code_hybrid`, `search_graph_context`, `lookup_file_or_doc`, `get_symbol_definition`, `find_symbol_references`, `get_call_hierarchy`, `diff_ast`, `index_repository`, `refresh_git_changes`, `get_kb_status`) cover AST/GraphRAG/frontmatter/CoW branches. Context Mode tools (`run_sandbox`, `batch_execute`, `index_content`, `search_context`, `resume_session`, `get_context_stats`) keep raw large output out of context and persist compaction memory. Resources: `helios://atlas`, `helios://doc-drift`, `helios://session-state`, `helios://context-stats`. CLI: `setup`, `hook`, `context`, `doctor`, `drift`, `emit-agents-md`."
     } else {
-        "HeliosDB CodeKB MCP server (profile tool surface). Key wrappers: `helios_ask` (hybrid NL router with `max_chunks_per_doc`), `helios_atlas` (PageRank hubs and shared artifacts), `helios_doc_lookup` (`content_mode`: `none`|`frontmatter`|`excerpt`|`full`, `line_range`, inherited YAML `doc_meta`), `helios_doc_drift` (stale docs referencing changed code/scripts), `helios_symbol_card`, and `helios_git_summary`. Read and diff tools accept `branch` for zero-copy Git worktree CoW branches."
+        "HeliosDB CodeKB MCP server (profile tool surface). Key wrappers: `helios_ask`, `helios_atlas`, `helios_doc_lookup`, `helios_doc_drift`, `helios_symbol_card`, `helios_git_summary`. Context Mode tools (`run_sandbox`, `batch_execute`, `index_content`, `search_context`, `resume_session`, `get_context_stats`) remain directly callable. Resources: `helios://atlas`, `helios://doc-drift`, `helios://session-state`, `helios://context-stats`."
+    }
+}
+
+fn extract_session_hint(req_meta: Option<&serde_json::Value>) -> Option<&str> {
+    let meta = req_meta?.as_object()?;
+    meta.get("sessionId")
+        .or_else(|| meta.get("session_id"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn resources_list_response(req: &heliosdb_nano::mcp::rpc::RpcRequest) -> String {
+    let id = req.id.clone().unwrap_or(serde_json::Value::Null);
+    let payload = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "result": {
+            "resources": [
+                {
+                    "uri": "helios://atlas",
+                    "name": "KB Atlas",
+                    "description": "Pre-computed PageRank hub documents, shared artifacts, code hubs, and domain clusters.",
+                    "mimeType": "text/markdown"
+                },
+                {
+                    "uri": "helios://doc-drift",
+                    "name": "Documentation Drift Report",
+                    "description": "Documents referencing code or scripts modified after the document updated_at timestamp.",
+                    "mimeType": "application/json"
+                },
+                {
+                    "uri": "helios://session-state",
+                    "name": "Session Compaction State",
+                    "description": "Compact priority-decayed <codekb_session_state> block from the per-project context store.",
+                    "mimeType": "text/plain"
+                },
+                {
+                    "uri": "helios://context-stats",
+                    "name": "Context Savings Statistics",
+                    "description": "Live session and project byte/token savings, hook replacements, and spool status.",
+                    "mimeType": "application/json"
+                }
+            ]
+        }
+    });
+    serde_json::to_string(&payload).unwrap_or_default()
+}
+
+fn resources_read_response(
+    db: &heliosdb_nano::EmbeddedDatabase,
+    req: &heliosdb_nano::mcp::rpc::RpcRequest,
+    cfg: &GatewayCfg,
+) -> String {
+    let id = req.id.clone().unwrap_or(serde_json::Value::Null);
+    let uri = req
+        .params
+        .get("uri")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+    let session_hint = extract_session_hint(req.params.get("_meta"));
+
+    let res = match uri {
+        "helios://atlas" => {
+            let label = cfg
+                .runtime_ctx
+                .as_deref()
+                .and_then(|c| c.source_root.file_name())
+                .and_then(|n| n.to_str())
+                .unwrap_or("codekb");
+            let atlas = distill::read_kb_atlas(db)
+                .ok()
+                .flatten()
+                .or_else(|| distill::build_kb_atlas(db).ok());
+            match atlas {
+                Some(a) => Ok((
+                    "text/markdown",
+                    distill::render_agents_md_block(&a, label),
+                )),
+                None => Ok(("text/markdown", "KB atlas not available yet.".to_string())),
+            }
+        }
+        "helios://doc-drift" => match drift::detect_doc_drift(db, 25, None) {
+            Ok(report) => Ok((
+                "application/json",
+                serde_json::to_string_pretty(&report).unwrap_or_else(|_| "{}".to_string()),
+            )),
+            Err(e) => Err(format!("doc-drift failed: {e}")),
+        },
+        "helios://session-state" => {
+            let Some(ctx) = cfg.runtime_ctx.as_deref() else {
+                return plugin_handler_error_response(
+                    id,
+                    "helios://session-state requires server runtime context".to_string(),
+                );
+            };
+            match ctx_store::ContextStore::open_for_workspace(&ctx.source_root) {
+                Ok(store) => {
+                    let sid = store.resolve_session_id(None, session_hint);
+                    let events = store.read_session_events(&sid).unwrap_or_default();
+                    let sources = store.list_session_sources(&sid, 20).unwrap_or_default();
+                    let turn = events.iter().map(|e| e.turn).max().unwrap_or(0);
+                    Ok((
+                        "text/plain",
+                        session_memory::render_session_state(&sid, &events, &sources, turn, ""),
+                    ))
+                }
+                Err(e) => Err(format!("open context store failed: {e}")),
+            }
+        }
+        "helios://context-stats" => {
+            let Some(ctx) = cfg.runtime_ctx.as_deref() else {
+                return plugin_handler_error_response(
+                    id,
+                    "helios://context-stats requires server runtime context".to_string(),
+                );
+            };
+            match ctx_store::ContextStore::open_for_workspace(&ctx.source_root) {
+                Ok(store) => {
+                    let sid = store.resolve_session_id(None, session_hint);
+                    match store.compute_stats(&sid, "mcp") {
+                        Ok(stats) => Ok((
+                            "application/json",
+                            serde_json::to_string_pretty(&stats)
+                                .unwrap_or_else(|_| "{}".to_string()),
+                        )),
+                        Err(e) => Err(format!("compute stats failed: {e}")),
+                    }
+                }
+                Err(e) => Err(format!("open context store failed: {e}")),
+            }
+        }
+        other => Err(format!("unknown resource URI `{other}`")),
+    };
+
+    match res {
+        Ok((mime, text)) => serde_json::to_string(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {
+                "contents": [{
+                    "uri": uri,
+                    "mimeType": mime,
+                    "text": text
+                }]
+            }
+        }))
+        .unwrap_or_default(),
+        Err(msg) => serde_json::to_string(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": {
+                "code": -32002,
+                "message": msg
+            }
+        }))
+        .unwrap_or_default(),
     }
 }
 
@@ -1326,6 +1504,24 @@ fn mega_tool_dispatch(
         }
     };
     let sub_args = args.get("args").cloned().unwrap_or(serde_json::json!({}));
+    let session_hint = extract_session_hint(req.params.get("_meta"));
+    if let Some(resolved) = wrappers::resolve_action_name(&action) {
+        if discrete_tools::is_context_tool(resolved) {
+            if let Some(result) = discrete_tools::dispatch_discrete_with_session(
+                db,
+                cfg.runtime_ctx.as_deref(),
+                resolved,
+                &sub_args,
+                session_hint,
+            ) {
+                let raw = match result {
+                    Ok(v) => discrete_success_response(id, v),
+                    Err(msg) => plugin_handler_error_response(id, msg),
+                };
+                return Some(apply_gateway_rewrite(&raw, "tools/call", cfg));
+            }
+        }
+    }
     if let Some(result) = wrappers::dispatch_mega(db, &action, &sub_args) {
         let raw = match result {
             Ok(v) => plugin_success_response(id, v),
@@ -1375,6 +1571,10 @@ fn dispatch_rpc_with_gateway(
 
     let raw_out = if method == "server/discover" {
         server_discover_response(db, &req, cfg)
+    } else if method == "resources/list" {
+        resources_list_response(&req)
+    } else if method == "resources/read" {
+        resources_read_response(db, &req, cfg)
     } else if method == "initialize" {
         let negotiated = negotiate_protocol_version(&req.params);
         let resp = heliosdb_nano::mcp::rpc::handle_rpc_with_db(db, req);
@@ -1402,11 +1602,13 @@ fn dispatch_rpc_with_gateway(
                     .params
                     .get("arguments")
                     .unwrap_or(&serde_json::Value::Null);
-                if let Some(result) = discrete_tools::dispatch_discrete(
+                let session_hint = extract_session_hint(req_meta.as_ref());
+                if let Some(result) = discrete_tools::dispatch_discrete_with_session(
                     db,
                     cfg.runtime_ctx.as_deref(),
                     name,
                     sub_args,
+                    session_hint,
                 ) {
                     let raw = match result {
                         Ok(v) => discrete_success_response(id.clone(), v),
@@ -3074,7 +3276,7 @@ mod tests {
         assert_eq!(disc["result"]["resultType"], "complete");
         assert_eq!(disc["result"]["ttlMs"], DISCOVERY_TTL_MS);
         assert_eq!(disc["result"]["cacheScope"], "server");
-        assert_eq!(disc["result"]["toolCount"], 10);
+        assert_eq!(disc["result"]["toolCount"], 16);
         assert_eq!(disc["result"]["_meta"]["traceId"], "abc-123");
 
         let call_req = RpcRequest {

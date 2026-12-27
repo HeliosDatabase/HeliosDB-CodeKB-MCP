@@ -42,7 +42,7 @@ impl RuntimeContext {
     }
 }
 
-pub const DISCRETE_TOOL_NAMES: &[&str] = &[
+pub const CODEKB_ONLY_TOOL_NAMES: &[&str] = &[
     "search_code_hybrid",
     "search_graph_context",
     "lookup_file_or_doc",
@@ -55,12 +55,59 @@ pub const DISCRETE_TOOL_NAMES: &[&str] = &[
     "get_kb_status",
 ];
 
+pub const CONTEXT_TOOL_NAMES: &[&str] = &[
+    "run_sandbox",
+    "batch_execute",
+    "index_content",
+    "search_context",
+    "resume_session",
+    "get_context_stats",
+];
+
+pub const DISCRETE_TOOL_NAMES: &[&str] = &[
+    "search_code_hybrid",
+    "search_graph_context",
+    "lookup_file_or_doc",
+    "get_symbol_definition",
+    "find_symbol_references",
+    "get_call_hierarchy",
+    "diff_ast",
+    "index_repository",
+    "refresh_git_changes",
+    "get_kb_status",
+    "run_sandbox",
+    "batch_execute",
+    "index_content",
+    "search_context",
+    "resume_session",
+    "get_context_stats",
+];
+
+pub fn is_codekb_only_tool(name: &str) -> bool {
+    CODEKB_ONLY_TOOL_NAMES.contains(&name)
+}
+
+pub fn is_context_tool(name: &str) -> bool {
+    CONTEXT_TOOL_NAMES.contains(&name)
+}
+
 pub fn is_discrete_tool(name: &str) -> bool {
     DISCRETE_TOOL_NAMES.contains(&name)
 }
 
 pub fn is_read_only_tool(name: &str) -> bool {
-    !matches!(name, "index_repository" | "refresh_git_changes")
+    !matches!(
+        name,
+        "index_repository"
+            | "refresh_git_changes"
+            | "run_sandbox"
+            | "batch_execute"
+            | "index_content"
+    )
+}
+
+pub fn is_cacheable_tool(name: &str) -> bool {
+    is_read_only_tool(name) && !is_context_tool(name)
 }
 
 pub struct DiscreteToolDesc {
@@ -70,6 +117,7 @@ pub struct DiscreteToolDesc {
     pub read_only: bool,
     pub destructive: bool,
     pub idempotent: bool,
+    pub open_world: bool,
     pub input_schema: fn() -> JsonValue,
     pub output_schema: fn() -> JsonValue,
     pub allowed_keys: &'static [&'static str],
@@ -85,6 +133,7 @@ pub const DISCRETE_TOOLS: &[DiscreteToolDesc] = &[
         read_only: true,
         destructive: false,
         idempotent: true,
+        open_world: false,
         input_schema: schema_search_code_hybrid_in,
         output_schema: schema_search_code_hybrid_out,
         allowed_keys: &["query", "limit", "lang", "kind", "path_glob", "branch"],
@@ -97,6 +146,7 @@ pub const DISCRETE_TOOLS: &[DiscreteToolDesc] = &[
         read_only: true,
         destructive: false,
         idempotent: true,
+        open_world: false,
         input_schema: schema_search_graph_context_in,
         output_schema: schema_search_graph_context_out,
         allowed_keys: &[
@@ -119,6 +169,7 @@ pub const DISCRETE_TOOLS: &[DiscreteToolDesc] = &[
         read_only: true,
         destructive: false,
         idempotent: true,
+        open_world: false,
         input_schema: schema_lookup_file_or_doc_in,
         output_schema: schema_lookup_file_or_doc_out,
         allowed_keys: &[
@@ -142,6 +193,7 @@ pub const DISCRETE_TOOLS: &[DiscreteToolDesc] = &[
         read_only: true,
         destructive: false,
         idempotent: true,
+        open_world: false,
         input_schema: schema_get_symbol_definition_in,
         output_schema: schema_get_symbol_definition_out,
         allowed_keys: &["name", "hint_file", "hint_kind", "branch"],
@@ -154,6 +206,7 @@ pub const DISCRETE_TOOLS: &[DiscreteToolDesc] = &[
         read_only: true,
         destructive: false,
         idempotent: true,
+        open_world: false,
         input_schema: schema_find_symbol_references_in,
         output_schema: schema_find_symbol_references_out,
         allowed_keys: &["symbol_id", "name", "hint_file", "branch"],
@@ -166,6 +219,7 @@ pub const DISCRETE_TOOLS: &[DiscreteToolDesc] = &[
         read_only: true,
         destructive: false,
         idempotent: true,
+        open_world: false,
         input_schema: schema_get_call_hierarchy_in,
         output_schema: schema_get_call_hierarchy_out,
         allowed_keys: &["symbol_id", "name", "hint_file", "direction", "depth", "branch"],
@@ -178,6 +232,7 @@ pub const DISCRETE_TOOLS: &[DiscreteToolDesc] = &[
         read_only: true,
         destructive: false,
         idempotent: true,
+        open_world: false,
         input_schema: schema_diff_ast_in,
         output_schema: schema_diff_ast_out,
         allowed_keys: &[
@@ -200,6 +255,7 @@ pub const DISCRETE_TOOLS: &[DiscreteToolDesc] = &[
         read_only: false,
         destructive: false,
         idempotent: true,
+        open_world: false,
         input_schema: schema_index_repository_in,
         output_schema: schema_index_repository_out,
         allowed_keys: &[
@@ -218,6 +274,7 @@ pub const DISCRETE_TOOLS: &[DiscreteToolDesc] = &[
         read_only: false,
         destructive: false,
         idempotent: true,
+        open_world: false,
         input_schema: schema_refresh_git_changes_in,
         output_schema: schema_refresh_git_changes_out,
         allowed_keys: &[
@@ -237,16 +294,100 @@ pub const DISCRETE_TOOLS: &[DiscreteToolDesc] = &[
         read_only: true,
         destructive: false,
         idempotent: true,
+        open_world: false,
         input_schema: schema_get_kb_status_in,
         output_schema: schema_get_kb_status_out,
         allowed_keys: &["branch", "include_branches"],
         handler: handle_get_kb_status,
     },
+    DiscreteToolDesc {
+        name: "run_sandbox",
+        title: "Run sandboxed script",
+        description: "Execute shell, python, javascript, or typescript code in the workspace directory with credential stripping and auto-indexing of large outputs. When to use: analyzing logs, CSVs, JSON payloads, or noisy command outputs so only printed summaries enter context. When not to use: small file reads (call lookup_file_or_doc) or indexed symbol queries (call search_code_hybrid).",
+        read_only: false,
+        destructive: false,
+        idempotent: false,
+        open_world: false,
+        input_schema: schema_run_sandbox_in,
+        output_schema: schema_run_sandbox_out,
+        allowed_keys: &["language", "code", "file", "intent", "timeout_ms", "summary"],
+        handler: handle_run_sandbox_stub,
+    },
+    DiscreteToolDesc {
+        name: "batch_execute",
+        title: "Batch shell commands",
+        description: "Run multiple shell commands sequentially under one deadline, index combined output losslessly, and answer follow-up queries with deduplication. When to use: gathering diagnostic outputs across several commands in one round-trip. When not to use: running a single script (call run_sandbox) or querying indexed symbols (call search_code_hybrid).",
+        read_only: false,
+        destructive: false,
+        idempotent: false,
+        open_world: false,
+        input_schema: schema_batch_execute_in,
+        output_schema: schema_batch_execute_out,
+        allowed_keys: &["commands", "queries", "timeout_ms"],
+        handler: handle_batch_execute_stub,
+    },
+    DiscreteToolDesc {
+        name: "index_content",
+        title: "Index content into context store",
+        description: "Chunk and store a workspace file, inline text, or public HTTP/HTTPS URL into the per-project context store under a short handle. When to use: caching large logs, API docs, or web pages for repeated search_context lookups. When not to use: indexing source code into the CodeKB graph (call index_repository or refresh_git_changes).",
+        read_only: false,
+        destructive: false,
+        idempotent: true,
+        open_world: true,
+        input_schema: schema_index_content_in,
+        output_schema: schema_index_content_out,
+        allowed_keys: &["path", "content", "url", "source"],
+        handler: handle_index_content_stub,
+    },
+    DiscreteToolDesc {
+        name: "search_context",
+        title: "Search context store",
+        description: "Query indexed sandbox outputs, stored documents, JSON arrays, or session timeline inside the per-project context store. When to use: retrieving omitted lines or follow-up excerpts from run_sandbox, batch_execute, index_content, or hook replacements. When not to use: searching AST symbols or repo docs (call search_code_hybrid or lookup_file_or_doc).",
+        read_only: true,
+        destructive: false,
+        idempotent: true,
+        open_world: false,
+        input_schema: schema_search_context_in,
+        output_schema: schema_search_context_out,
+        allowed_keys: &["queries", "scope", "source", "offset", "sort", "after"],
+        handler: handle_search_context_stub,
+    },
+    DiscreteToolDesc {
+        name: "resume_session",
+        title: "Resume session state",
+        description: "Return the compact priority-decayed session state block or fetch one full journal event by sequence number. When to use: recovering context after compaction or inspecting an omitted event referenced by seq. When not to use: keyword searching across stored outputs (call search_context).",
+        read_only: true,
+        destructive: false,
+        idempotent: true,
+        open_world: false,
+        input_schema: schema_resume_session_in,
+        output_schema: schema_resume_session_out,
+        allowed_keys: &["session_id", "seq"],
+        handler: handle_resume_session_stub,
+    },
+    DiscreteToolDesc {
+        name: "get_context_stats",
+        title: "Get context savings stats",
+        description: "Report session and project byte/token savings, hook replacement counts, stored source counts, and spool status from the context store. When to use: auditing context-window efficiency or diagnosing hook activity. When not to use: checking CodeKB AST/graph counts (call get_kb_status).",
+        read_only: true,
+        destructive: false,
+        idempotent: true,
+        open_world: false,
+        input_schema: schema_get_context_stats_in,
+        output_schema: schema_get_context_stats_out,
+        allowed_keys: &["session_id"],
+        handler: handle_get_context_stats_stub,
+    },
 ];
 
 pub fn discrete_tools_descriptors() -> Vec<JsonValue> {
+    discrete_tools_descriptors_for_profile(false)
+}
+
+pub fn discrete_tools_descriptors_for_profile(codekb_only: bool) -> Vec<JsonValue> {
     DISCRETE_TOOLS
         .iter()
+        .filter(|t| !codekb_only || is_codekb_only_tool(t.name))
         .map(|t| {
             json!({
                 "name": t.name,
@@ -258,7 +399,7 @@ pub fn discrete_tools_descriptors() -> Vec<JsonValue> {
                     "readOnlyHint": t.read_only,
                     "destructiveHint": t.destructive,
                     "idempotentHint": t.idempotent,
-                    "openWorldHint": false,
+                    "openWorldHint": t.open_world,
                 }
             })
         })
@@ -287,9 +428,23 @@ pub fn dispatch_discrete(
     name: &str,
     args: &JsonValue,
 ) -> Option<Result<JsonValue, String>> {
+    dispatch_discrete_with_session(db, ctx, name, args, None)
+}
+
+pub fn dispatch_discrete_with_session(
+    db: &EmbeddedDatabase,
+    ctx: Option<&RuntimeContext>,
+    name: &str,
+    args: &JsonValue,
+    session_hint: Option<&str>,
+) -> Option<Result<JsonValue, String>> {
     let tool = DISCRETE_TOOLS.iter().find(|t| t.name == name)?;
     if let Err(e) = validate_args_object(args, tool.allowed_keys) {
         return Some(Err(e));
+    }
+
+    if is_context_tool(name) {
+        return Some(dispatch_context_tool(ctx, name, args, session_hint));
     }
 
     let branch_arg = args
@@ -313,7 +468,7 @@ pub fn dispatch_discrete(
         })
     };
 
-    if is_read_only_tool(name) {
+    if is_cacheable_tool(name) {
         Some(wrappers::cached_or_run(name, args, run))
     } else {
         let res = run();
@@ -1852,6 +2007,693 @@ fn schema_get_kb_status_out() -> JsonValue {
     })
 }
 
+// ---------------------------------------------------------------------------
+// Context Mode tool handlers (v0.5.0)
+// ---------------------------------------------------------------------------
+
+fn handle_run_sandbox_stub(
+    _db: &EmbeddedDatabase,
+    _ctx: Option<&RuntimeContext>,
+    _args: &JsonValue,
+) -> Result<JsonValue, String> {
+    Err("internal error: run_sandbox routed outside context dispatcher".to_string())
+}
+
+fn handle_batch_execute_stub(
+    _db: &EmbeddedDatabase,
+    _ctx: Option<&RuntimeContext>,
+    _args: &JsonValue,
+) -> Result<JsonValue, String> {
+    Err("internal error: batch_execute routed outside context dispatcher".to_string())
+}
+
+fn handle_index_content_stub(
+    _db: &EmbeddedDatabase,
+    _ctx: Option<&RuntimeContext>,
+    _args: &JsonValue,
+) -> Result<JsonValue, String> {
+    Err("internal error: index_content routed outside context dispatcher".to_string())
+}
+
+fn handle_search_context_stub(
+    _db: &EmbeddedDatabase,
+    _ctx: Option<&RuntimeContext>,
+    _args: &JsonValue,
+) -> Result<JsonValue, String> {
+    Err("internal error: search_context routed outside context dispatcher".to_string())
+}
+
+fn handle_resume_session_stub(
+    _db: &EmbeddedDatabase,
+    _ctx: Option<&RuntimeContext>,
+    _args: &JsonValue,
+) -> Result<JsonValue, String> {
+    Err("internal error: resume_session routed outside context dispatcher".to_string())
+}
+
+fn handle_get_context_stats_stub(
+    _db: &EmbeddedDatabase,
+    _ctx: Option<&RuntimeContext>,
+    _args: &JsonValue,
+) -> Result<JsonValue, String> {
+    Err("internal error: get_context_stats routed outside context dispatcher".to_string())
+}
+
+fn dispatch_context_tool(
+    ctx: Option<&RuntimeContext>,
+    name: &str,
+    args: &JsonValue,
+    session_hint: Option<&str>,
+) -> Result<JsonValue, String> {
+    let ctx = ctx.ok_or_else(|| format!("{name} requires server runtime context"))?;
+    let store = crate::ctx_store::ContextStore::open_for_workspace(&ctx.source_root)
+        .map_err(|e| format!("open context store: {e}"))?;
+    let worktree = ctx.source_root.to_string_lossy().into_owned();
+    let explicit_session = opt_str(args, "session_id");
+    let session_id = store.resolve_session_id(explicit_session, session_hint);
+
+    match name {
+        "run_sandbox" => {
+            let language = req_nonempty_str(args, "language")?.to_string();
+            let code = args
+                .get("code")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| "missing required non-empty string `code`".to_string())?
+                .to_string();
+            let file = opt_str(args, "file").map(str::to_string);
+            let intent = opt_str(args, "intent").map(str::to_string);
+            let timeout_ms = opt_u64(args, "timeout_ms", crate::sandbox::DEFAULT_TIMEOUT_MS);
+            let summary = args
+                .get("summary")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let reply = crate::sandbox::execute_sandbox(
+                &ctx.source_root,
+                &store,
+                &session_id,
+                "mcp",
+                &crate::sandbox::SandboxRequest {
+                    language,
+                    code,
+                    file,
+                    intent,
+                    timeout_ms,
+                    summary,
+                },
+            )?;
+            serde_json::to_value(reply).map_err(|e| format!("serialize sandbox reply: {e}"))
+        }
+        "batch_execute" => {
+            let commands = string_array_arg(args, "commands");
+            let queries = string_array_arg(args, "queries");
+            let timeout_ms = opt_u64(args, "timeout_ms", crate::sandbox::DEFAULT_TIMEOUT_MS);
+            let reply = crate::sandbox::execute_batch(
+                &ctx.source_root,
+                &store,
+                &session_id,
+                "mcp",
+                &crate::sandbox::BatchRequest {
+                    commands,
+                    queries,
+                    timeout_ms,
+                },
+            )?;
+            serde_json::to_value(reply).map_err(|e| format!("serialize batch reply: {e}"))
+        }
+        "index_content" => {
+            let path = opt_str(args, "path");
+            let content = args.get("content").and_then(|v| v.as_str());
+            let url = opt_str(args, "url");
+            let custom_source = opt_str(args, "source");
+
+            let provided = usize::from(path.is_some())
+                + usize::from(content.is_some())
+                + usize::from(url.is_some());
+            if provided != 1 {
+                return Err(
+                    "index_content requires exactly one of `path`, `content`, or `url`".to_string(),
+                );
+            }
+
+            if let Some(raw_path) = path {
+                let target = validate_workspace_path(&ctx.source_root, Path::new(raw_path), true)?;
+                if target.is_dir() {
+                    let mut sources_indexed = 0usize;
+                    let mut total_chunks = 0usize;
+                    let mut total_bytes = 0usize;
+                    let mut last_handle = String::new();
+                    for entry in WalkBuilder::new(&target).build().flatten() {
+                        let ep = entry.path();
+                        if !ep.is_file() {
+                            continue;
+                        }
+                        let Ok(canonical_entry) = std::fs::canonicalize(ep) else {
+                            continue;
+                        };
+                        if !canonical_entry.starts_with(&ctx.source_root) {
+                            continue;
+                        }
+                        let Ok(bytes) = std::fs::read(&canonical_entry) else {
+                            continue;
+                        };
+                        let Ok(text) = String::from_utf8(bytes) else {
+                            continue;
+                        };
+                        let rel = canonical_entry
+                            .strip_prefix(&ctx.source_root)
+                            .unwrap_or(&canonical_entry)
+                            .to_string_lossy()
+                            .replace('\\', "/");
+                        let kind = chunk_kind_for_path(&rel);
+                        let chunks = crate::ctx_chunk::chunk_text(
+                            &text,
+                            kind,
+                            crate::ctx_chunk::MAX_CHUNK_BYTES,
+                        );
+                        let stored = store
+                            .store_source(
+                                crate::ctx_store::StoreSourceReq {
+                                    session_id: session_id.clone(),
+                                    worktree: worktree.clone(),
+                                    agent: "mcp".to_string(),
+                                    kind: "path".to_string(),
+                                    label: rel,
+                                    bytes_total: text.len(),
+                                    dedup_doc: true,
+                                    bet_key: None,
+                                },
+                                chunks,
+                                crate::ctx_store::DEFAULT_LOCK_TIMEOUT_MS,
+                            )
+                            .map_err(|e| format!("store source: {e}"))?;
+                        sources_indexed += 1;
+                        total_chunks += stored.chunk_count;
+                        total_bytes += text.len();
+                        last_handle = stored.handle;
+                    }
+                    Ok(json!({
+                        "status": "ok",
+                        "source_handle": last_handle,
+                        "label": raw_path,
+                        "sources_indexed": sources_indexed,
+                        "chunks": total_chunks,
+                        "bytes": total_bytes,
+                        "unchanged": false,
+                    }))
+                } else {
+                    let text = std::fs::read_to_string(&target)
+                        .map_err(|e| format!("read `{raw_path}`: {e}"))?;
+                    let rel = target
+                        .strip_prefix(&ctx.source_root)
+                        .unwrap_or(&target)
+                        .to_string_lossy()
+                        .replace('\\', "/");
+                    let label = custom_source.unwrap_or(&rel).to_string();
+                    let kind = chunk_kind_for_path(&rel);
+                    let chunks = crate::ctx_chunk::chunk_text(
+                        &text,
+                        kind,
+                        crate::ctx_chunk::MAX_CHUNK_BYTES,
+                    );
+                    let stored = store
+                        .store_source(
+                            crate::ctx_store::StoreSourceReq {
+                                session_id: session_id.clone(),
+                                worktree: worktree.clone(),
+                                agent: "mcp".to_string(),
+                                kind: "path".to_string(),
+                                label: label.clone(),
+                                bytes_total: text.len(),
+                                dedup_doc: custom_source.is_none(),
+                                bet_key: None,
+                            },
+                            chunks,
+                            crate::ctx_store::DEFAULT_LOCK_TIMEOUT_MS,
+                        )
+                        .map_err(|e| format!("store source: {e}"))?;
+                    let _ = store.append_event(
+                        crate::ctx_store::NewJournalEvent {
+                            session_id,
+                            worktree,
+                            agent: "mcp".to_string(),
+                            subagent: None,
+                            kind: "index".to_string(),
+                            tool: Some("index_content".to_string()),
+                            key: Some(label.clone()),
+                            path: Some(rel),
+                            ok: true,
+                            exit_code: None,
+                            bytes: text.len(),
+                            body: format!("indexed {} ({})", label, stored.handle),
+                            turn: 0,
+                            sandbox_bytes: text.len(),
+                            returned_bytes: stored.handle.len() + 48,
+                        },
+                        crate::ctx_store::DEFAULT_LOCK_TIMEOUT_MS,
+                    );
+                    Ok(json!({
+                        "status": "ok",
+                        "source_handle": stored.handle,
+                        "label": label,
+                        "sources_indexed": 1,
+                        "chunks": stored.chunk_count,
+                        "bytes": text.len(),
+                        "unchanged": stored.unchanged,
+                    }))
+                }
+            } else if let Some(text) = content {
+                let label = custom_source.unwrap_or("content").to_string();
+                let kind = if crate::ctx_chunk::has_markdown_structure(text) {
+                    crate::ctx_chunk::ChunkKind::Markdown
+                } else {
+                    crate::ctx_chunk::ChunkKind::Text
+                };
+                let chunks =
+                    crate::ctx_chunk::chunk_text(text, kind, crate::ctx_chunk::MAX_CHUNK_BYTES);
+                let stored = store
+                    .store_source(
+                        crate::ctx_store::StoreSourceReq {
+                            session_id: session_id.clone(),
+                            worktree: worktree.clone(),
+                            agent: "mcp".to_string(),
+                            kind: "content".to_string(),
+                            label: label.clone(),
+                            bytes_total: text.len(),
+                            dedup_doc: false,
+                            bet_key: None,
+                        },
+                        chunks,
+                        crate::ctx_store::DEFAULT_LOCK_TIMEOUT_MS,
+                    )
+                    .map_err(|e| format!("store source: {e}"))?;
+                let _ = store.append_event(
+                    crate::ctx_store::NewJournalEvent {
+                        session_id,
+                        worktree,
+                        agent: "mcp".to_string(),
+                        subagent: None,
+                        kind: "index".to_string(),
+                        tool: Some("index_content".to_string()),
+                        key: Some(label.clone()),
+                        path: None,
+                        ok: true,
+                        exit_code: None,
+                        bytes: text.len(),
+                        body: format!("indexed {} ({})", label, stored.handle),
+                        turn: 0,
+                        sandbox_bytes: text.len(),
+                        returned_bytes: stored.handle.len() + 48,
+                    },
+                    crate::ctx_store::DEFAULT_LOCK_TIMEOUT_MS,
+                );
+                Ok(json!({
+                    "status": "ok",
+                    "source_handle": stored.handle,
+                    "label": label,
+                    "sources_indexed": 1,
+                    "chunks": stored.chunk_count,
+                    "bytes": text.len(),
+                    "unchanged": false,
+                }))
+            } else {
+                let target_url = url.expect("checked exactly one");
+                let fetched = crate::sandbox::safe_fetch_url(target_url, false)?;
+                let label = custom_source.unwrap_or(&fetched.final_url).to_string();
+                let is_html = fetched
+                    .content_type
+                    .to_ascii_lowercase()
+                    .contains("text/html")
+                    || fetched.body_text.trim_start().starts_with('<');
+                let (kind, indexed_text) = if is_html {
+                    let raw_chunks = crate::ctx_chunk::chunk_text(
+                        &fetched.body_text,
+                        crate::ctx_chunk::ChunkKind::Text,
+                        crate::ctx_chunk::MAX_CHUNK_BYTES,
+                    );
+                    let _ = store.store_source(
+                        crate::ctx_store::StoreSourceReq {
+                            session_id: session_id.clone(),
+                            worktree: worktree.clone(),
+                            agent: "mcp".to_string(),
+                            kind: "url".to_string(),
+                            label: format!("{label} (raw)"),
+                            bytes_total: fetched.body_text.len(),
+                            dedup_doc: true,
+                            bet_key: None,
+                        },
+                        raw_chunks,
+                        crate::ctx_store::DEFAULT_LOCK_TIMEOUT_MS,
+                    );
+                    (
+                        crate::ctx_chunk::ChunkKind::Markdown,
+                        crate::ctx_chunk::html_to_readable(&fetched.body_text),
+                    )
+                } else {
+                    (
+                        crate::ctx_chunk::ChunkKind::Text,
+                        fetched.body_text.clone(),
+                    )
+                };
+                let chunks = crate::ctx_chunk::chunk_text(
+                    &indexed_text,
+                    kind,
+                    crate::ctx_chunk::MAX_CHUNK_BYTES,
+                );
+                let stored = store
+                    .store_source(
+                        crate::ctx_store::StoreSourceReq {
+                            session_id: session_id.clone(),
+                            worktree: worktree.clone(),
+                            agent: "mcp".to_string(),
+                            kind: "url".to_string(),
+                            label: label.clone(),
+                            bytes_total: fetched.body_text.len(),
+                            dedup_doc: true,
+                            bet_key: None,
+                        },
+                        chunks,
+                        crate::ctx_store::DEFAULT_LOCK_TIMEOUT_MS,
+                    )
+                    .map_err(|e| format!("store url source: {e}"))?;
+                let _ = store.append_event(
+                    crate::ctx_store::NewJournalEvent {
+                        session_id,
+                        worktree,
+                        agent: "mcp".to_string(),
+                        subagent: None,
+                        kind: "index".to_string(),
+                        tool: Some("index_content".to_string()),
+                        key: Some(label.clone()),
+                        path: Some(fetched.final_url),
+                        ok: true,
+                        exit_code: None,
+                        bytes: fetched.body_text.len(),
+                        body: format!("indexed {} ({})", label, stored.handle),
+                        turn: 0,
+                        sandbox_bytes: fetched.body_text.len(),
+                        returned_bytes: stored.handle.len() + 48,
+                    },
+                    crate::ctx_store::DEFAULT_LOCK_TIMEOUT_MS,
+                );
+                Ok(json!({
+                    "status": "ok",
+                    "source_handle": stored.handle,
+                    "label": label,
+                    "sources_indexed": 1,
+                    "chunks": stored.chunk_count,
+                    "bytes": fetched.body_text.len(),
+                    "unchanged": stored.unchanged,
+                }))
+            }
+        }
+        "search_context" => {
+            let queries: Vec<String> = args
+                .get("queries")
+                .and_then(|v| v.as_array())
+                .ok_or_else(|| "search_context requires `queries` array".to_string())?
+                .iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect();
+            let scope = opt_str(args, "scope").unwrap_or("worktree");
+            let source = opt_str(args, "source");
+            let offset = opt_u64(args, "offset", 0) as usize;
+            let sort = opt_str(args, "sort").unwrap_or("relevance");
+            let after = args.get("after").and_then(|v| v.as_u64());
+            let resp = store
+                .search(crate::ctx_store::SearchRequest {
+                    session_id: &session_id,
+                    worktree: &worktree,
+                    queries: &queries,
+                    scope,
+                    source,
+                    offset,
+                    sort,
+                    after,
+                })
+                .map_err(|e| format!("search context store: {e}"))?;
+            serde_json::to_value(resp).map_err(|e| format!("serialize search response: {e}"))
+        }
+        "resume_session" => {
+            if let Some(seq) = args.get("seq").and_then(|v| v.as_u64()) {
+                let ev = store
+                    .read_event_by_seq(&session_id, seq)
+                    .map_err(|e| format!("read event #{seq}: {e}"))?;
+                let Some(ev) = ev else {
+                    return Err(format!(
+                        "no journal event #{seq} found for session `{session_id}`"
+                    ));
+                };
+                return Ok(json!({
+                    "session_id": session_id,
+                    "mode": "event",
+                    "seq": ev.seq,
+                    "kind": ev.kind,
+                    "body": ev.body,
+                }));
+            }
+            let events = store
+                .read_session_events(&session_id)
+                .map_err(|e| format!("read session events: {e}"))?;
+            let sources = store
+                .list_session_sources(&session_id, 20)
+                .map_err(|e| format!("list session sources: {e}"))?;
+            let current_turn = events.iter().map(|e| e.turn).max().unwrap_or(0);
+            let block = crate::session_memory::render_session_state(
+                &session_id,
+                &events,
+                &sources,
+                current_turn,
+                "",
+            );
+            Ok(json!({
+                "session_id": session_id,
+                "mode": "state_block",
+                "event_count": events.len(),
+                "source_count": sources.len(),
+                "state": block,
+            }))
+        }
+        "get_context_stats" => {
+            let stats = store
+                .compute_stats(&session_id, "mcp")
+                .map_err(|e| format!("compute context stats: {e}"))?;
+            serde_json::to_value(stats).map_err(|e| format!("serialize context stats: {e}"))
+        }
+        other => Err(format!("unknown context tool `{other}`")),
+    }
+}
+
+fn chunk_kind_for_path(path: &str) -> crate::ctx_chunk::ChunkKind {
+    let lc = path.to_ascii_lowercase();
+    if lc.ends_with(".md") || lc.ends_with(".markdown") {
+        crate::ctx_chunk::ChunkKind::Markdown
+    } else if lc.ends_with(".html") || lc.ends_with(".htm") {
+        crate::ctx_chunk::ChunkKind::Html
+    } else {
+        crate::ctx_chunk::ChunkKind::Text
+    }
+}
+
+fn schema_run_sandbox_in() -> JsonValue {
+    json!({
+        "$schema": JSON_SCHEMA_2020_12,
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["language", "code"],
+        "properties": {
+            "language": { "type": "string", "minLength": 1, "description": "Runtime language: shell, python, javascript, typescript, ruby, perl, awk, or jq." },
+            "code": { "type": "string", "minLength": 1, "description": "Script source code to execute inside the workspace directory." },
+            "file": { "type": "string", "minLength": 1, "description": "Optional workspace-relative file exposed to the script via CODEKB_FILE and CTX_FILE." },
+            "intent": { "type": "string", "minLength": 1, "description": "Optional focus phrase for selecting matching chunks when large output is indexed." },
+            "timeout_ms": { "type": "integer", "minimum": 100, "maximum": 300000, "default": 30000, "description": "Execution timeout in milliseconds (default 30000, max 300000)." },
+            "summary": { "type": "boolean", "default": false, "description": "Include the executed script echo header when output fits directly." }
+        }
+    })
+}
+
+fn schema_run_sandbox_out() -> JsonValue {
+    json!({
+        "$schema": JSON_SCHEMA_2020_12,
+        "type": "object",
+        "required": ["exit_code", "is_error", "output", "indexed", "sandbox_bytes", "returned_bytes", "saved_bytes", "reduction_pct"],
+        "properties": {
+            "exit_code": { "type": "integer" },
+            "is_error": { "type": "boolean" },
+            "output": { "type": "string" },
+            "indexed": { "type": "boolean" },
+            "source_handle": { "type": "string" },
+            "sandbox_bytes": { "type": "integer", "minimum": 0 },
+            "returned_bytes": { "type": "integer", "minimum": 0 },
+            "saved_bytes": { "type": "integer", "minimum": 0 },
+            "reduction_pct": { "type": "number" }
+        }
+    })
+}
+
+fn schema_batch_execute_in() -> JsonValue {
+    json!({
+        "$schema": JSON_SCHEMA_2020_12,
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["commands", "queries"],
+        "properties": {
+            "commands": { "type": "array", "minItems": 1, "maxItems": 32, "items": { "type": "string", "minLength": 1 }, "description": "Ordered list of shell commands executed under one shared deadline." },
+            "queries": { "type": "array", "minItems": 1, "maxItems": 20, "items": { "type": "string", "minLength": 1 }, "description": "Search queries run against the indexed combined output." },
+            "timeout_ms": { "type": "integer", "minimum": 100, "maximum": 300000, "default": 30000, "description": "Shared deadline for all commands in milliseconds." }
+        }
+    })
+}
+
+fn schema_batch_execute_out() -> JsonValue {
+    json!({
+        "$schema": JSON_SCHEMA_2020_12,
+        "type": "object",
+        "required": ["commands_run", "commands_total", "output", "source_handle", "sandbox_bytes", "returned_bytes", "saved_bytes", "reduction_pct"],
+        "properties": {
+            "commands_run": { "type": "integer", "minimum": 0 },
+            "commands_total": { "type": "integer", "minimum": 1 },
+            "output": { "type": "string" },
+            "source_handle": { "type": "string" },
+            "sandbox_bytes": { "type": "integer", "minimum": 0 },
+            "returned_bytes": { "type": "integer", "minimum": 0 },
+            "saved_bytes": { "type": "integer", "minimum": 0 },
+            "reduction_pct": { "type": "number" }
+        }
+    })
+}
+
+fn schema_index_content_in() -> JsonValue {
+    json!({
+        "$schema": JSON_SCHEMA_2020_12,
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+            "path": { "type": "string", "minLength": 1, "description": "Workspace-relative file or directory path to index." },
+            "content": { "type": "string", "minLength": 1, "description": "Inline text or Markdown content to index." },
+            "url": { "type": "string", "minLength": 1, "description": "Public HTTP or HTTPS URL to fetch safely and index." },
+            "source": { "type": "string", "minLength": 1, "description": "Optional human-readable label for the indexed source." }
+        }
+    })
+}
+
+fn schema_index_content_out() -> JsonValue {
+    json!({
+        "$schema": JSON_SCHEMA_2020_12,
+        "type": "object",
+        "required": ["status", "source_handle", "label", "sources_indexed", "chunks", "bytes", "unchanged"],
+        "properties": {
+            "status": { "type": "string", "enum": ["ok"] },
+            "source_handle": { "type": "string" },
+            "label": { "type": "string" },
+            "sources_indexed": { "type": "integer", "minimum": 0 },
+            "chunks": { "type": "integer", "minimum": 0 },
+            "bytes": { "type": "integer", "minimum": 0 },
+            "unchanged": { "type": "boolean" }
+        }
+    })
+}
+
+fn schema_search_context_in() -> JsonValue {
+    json!({
+        "$schema": JSON_SCHEMA_2020_12,
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["queries"],
+        "properties": {
+            "queries": { "type": "array", "items": { "type": "string" }, "description": "Search queries; pass [] with source for a card, or [\"\"] with source for ordered read-back." },
+            "scope": { "type": "string", "enum": ["session", "worktree", "project"], "default": "worktree", "description": "Visibility scope across stored context sources." },
+            "source": { "type": "string", "minLength": 1, "description": "Optional source handle (e.g. s1) or exact label filter." },
+            "offset": { "type": "integer", "minimum": 0, "default": 0, "description": "Pagination hit offset or byte offset for ordered read-back." },
+            "sort": { "type": "string", "enum": ["relevance", "timeline"], "default": "relevance", "description": "Sort mode: BM25 relevance or chronological timeline." },
+            "after": { "type": "integer", "minimum": 0, "description": "Epoch-millisecond cursor for timeline pagination." }
+        }
+    })
+}
+
+fn schema_search_context_out() -> JsonValue {
+    json!({
+        "$schema": JSON_SCHEMA_2020_12,
+        "type": "object",
+        "required": ["text", "mode", "scope", "hit_count", "has_more"],
+        "properties": {
+            "text": { "type": "string" },
+            "mode": { "type": "string" },
+            "scope": { "type": "string" },
+            "hit_count": { "type": "integer", "minimum": 0 },
+            "has_more": { "type": "boolean" },
+            "next_offset": { "type": ["integer", "null"] },
+            "next_after": { "type": ["integer", "null"] }
+        }
+    })
+}
+
+fn schema_resume_session_in() -> JsonValue {
+    json!({
+        "$schema": JSON_SCHEMA_2020_12,
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+            "session_id": { "type": "string", "minLength": 1, "description": "Optional session identifier override." },
+            "seq": { "type": "integer", "minimum": 1, "description": "Optional journal sequence number to retrieve in full." }
+        }
+    })
+}
+
+fn schema_resume_session_out() -> JsonValue {
+    json!({
+        "$schema": JSON_SCHEMA_2020_12,
+        "type": "object",
+        "required": ["session_id", "mode"],
+        "properties": {
+            "session_id": { "type": "string" },
+            "mode": { "type": "string", "enum": ["state_block", "event"] },
+            "event_count": { "type": "integer", "minimum": 0 },
+            "source_count": { "type": "integer", "minimum": 0 },
+            "state": { "type": "string" },
+            "seq": { "type": "integer" },
+            "kind": { "type": "string" },
+            "body": { "type": "string" }
+        }
+    })
+}
+
+fn schema_get_context_stats_in() -> JsonValue {
+    json!({
+        "$schema": JSON_SCHEMA_2020_12,
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+            "session_id": { "type": "string", "minLength": 1, "description": "Optional session identifier override." }
+        }
+    })
+}
+
+fn schema_get_context_stats_out() -> JsonValue {
+    json!({
+        "$schema": JSON_SCHEMA_2020_12,
+        "type": "object",
+        "required": ["project_key", "session_id", "session", "project", "by_tool", "by_agent", "hook_replaced_count", "source_count", "total_chunks", "total_source_bytes", "event_count", "pending_spool_count", "disk_bytes", "report"],
+        "properties": {
+            "project_key": { "type": "string" },
+            "project_dir": { "type": "string" },
+            "session_id": { "type": "string" },
+            "session": { "type": "object" },
+            "project": { "type": "object" },
+            "by_tool": { "type": "array", "items": { "type": "object" } },
+            "by_agent": { "type": "array", "items": { "type": "object" } },
+            "hook_replaced_count": { "type": "integer", "minimum": 0 },
+            "source_count": { "type": "integer", "minimum": 0 },
+            "total_chunks": { "type": "integer", "minimum": 0 },
+            "total_source_bytes": { "type": "integer", "minimum": 0 },
+            "event_count": { "type": "integer", "minimum": 0 },
+            "pending_spool_count": { "type": "integer", "minimum": 0 },
+            "disk_bytes": { "type": "integer", "minimum": 0 },
+            "report": { "type": "string" }
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1859,7 +2701,8 @@ mod tests {
     #[test]
     fn discrete_tools_count_and_schemas_are_strict() {
         let tools = discrete_tools_descriptors();
-        assert_eq!(tools.len(), 10);
+        assert_eq!(tools.len(), 16);
+        assert_eq!(discrete_tools_descriptors_for_profile(true).len(), 10);
         for t in &tools {
             let name = t["name"].as_str().unwrap();
             let desc = t["description"].as_str().unwrap();
@@ -1878,7 +2721,11 @@ mod tests {
             assert!(t["annotations"]["readOnlyHint"].is_boolean());
             assert!(t["annotations"]["destructiveHint"].is_boolean());
             assert!(t["annotations"]["idempotentHint"].is_boolean());
-            assert_eq!(t["annotations"]["openWorldHint"], false);
+            let expected_open_world = name == "index_content";
+            assert_eq!(
+                t["annotations"]["openWorldHint"], expected_open_world,
+                "{name} openWorldHint mismatch"
+            );
         }
     }
 
