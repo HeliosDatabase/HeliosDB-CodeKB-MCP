@@ -488,14 +488,13 @@ pub fn execute_sandbox(
             EXEC_PREVIEW_BYTES
         };
         let room = target_budget.saturating_sub(head.len() + footer.len() + 2);
-        let (selected, had_skipped) =
-            select_chunks_budgeted(&chunks, intent, room, Some(target_budget));
+        let (selected, had_skipped) = select_chunks_budgeted(&chunks, intent, room, None);
         let mut text = format!("{head}{selected}");
         if had_skipped || !fits {
             text.push_str(&footer);
         }
         (
-            cap_utf8_bytes(&text, OUTPUT_CAP_BYTES),
+            cap_utf8_bytes(&text, target_budget),
             true,
             Some(stored.handle),
         )
