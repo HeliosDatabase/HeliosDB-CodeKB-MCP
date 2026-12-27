@@ -141,7 +141,7 @@ pub struct CompactBoundary {
     pub at_ms: u64,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct StoreMeta {
     #[serde(default)]
     active_session: Option<String>,
@@ -163,6 +163,23 @@ struct StoreMeta {
     recall_seen_seqs: HashMap<String, Vec<u64>>,
     #[serde(default)]
     recall_seen_sources: HashMap<String, Vec<u64>>,
+}
+
+impl Default for StoreMeta {
+    fn default() -> Self {
+        Self {
+            active_session: None,
+            next_source_id: 1,
+            next_seq: 1,
+            compacted: HashMap::new(),
+            pending_compact: HashSet::new(),
+            hints_sent: HashSet::new(),
+            lost_bets: HashMap::new(),
+            active_bets: HashMap::new(),
+            recall_seen_seqs: HashMap::new(),
+            recall_seen_sources: HashMap::new(),
+        }
+    }
 }
 
 fn default_next_id() -> u64 {

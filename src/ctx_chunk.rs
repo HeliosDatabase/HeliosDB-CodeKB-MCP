@@ -1219,7 +1219,7 @@ mod tests {
     fn shape_digest_summarizes_json_array() {
         let json = r#"[{"id":1,"status":"ok","msg":"boot"},{"id":2,"status":"err","msg":"timeout_db_pool"}]"#;
         let digest = shape_digest(json, "timeout_db_pool", 240).expect("digest");
-        assert!(digest.starts_with("2 objects {id,status,msg}"));
+        assert!(digest.starts_with("2 objects {id,msg,status}"));
         assert!(digest.contains("timeout_db_pool"));
     }
 }
