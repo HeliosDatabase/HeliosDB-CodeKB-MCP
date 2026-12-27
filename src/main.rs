@@ -40,6 +40,7 @@ mod doc_search;
 mod drift;
 mod embedder;
 mod frontmatter;
+mod hooks;
 mod ingest;
 mod kb;
 mod linker;
@@ -49,6 +50,7 @@ mod sandbox;
 #[cfg(feature = "wrappers-semantic")]
 mod semantic_index;
 mod session_memory;
+mod setup;
 mod tool_meta;
 mod wrappers;
 
@@ -421,6 +423,63 @@ enum Commands {
         /// zero cross-doc edges, stale `.fastembed_cache` directories).
         #[arg(long, default_value_t = false)]
         hygiene: bool,
+
+        /// Emit machine-readable JSON diagnostics including context store and agents.
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+
+    /// Execute a fail-open agent lifecycle hook (reads JSON on stdin, writes JSON on stdout).
+    Hook {
+        /// Target agent host: claude-code | codex | gemini.
+        #[arg(long, value_parser = ["claude-code", "codex", "gemini"])]
+        agent: String,
+
+        /// Optional MCP tool-name prefix override.
+        #[arg(long, value_name = "PREFIX")]
+        tool_prefix: Option<String>,
+
+        /// Optional context store base directory override.
+        #[arg(long, value_name = "DIR")]
+        context_dir: Option<PathBuf>,
+    },
+
+    /// Configure MCP server and lifecycle hooks across coding agents with backups.
+    Setup {
+        /// Comma-separated agent list (claude-code,codex,gemini,cursor,vscode) or `all`.
+        /// Auto-detects installed agents when omitted.
+        #[arg(long, value_name = "LIST")]
+        agents: Option<String>,
+
+        /// Workspace source path to bind (defaults to current working directory).
+        #[arg(long)]
+        source: Option<PathBuf>,
+
+        /// Register an existing HTTP MCP endpoint URL instead of stdio `serve`.
+        #[arg(long, value_name = "URL")]
+        http_url: Option<String>,
+
+        /// Register MCP server entries only; skip agent lifecycle hooks.
+        #[arg(long, default_value_t = false)]
+        no_hooks: bool,
+
+        /// Preview changes without writing files or backups.
+        #[arg(long, default_value_t = false)]
+        dry_run: bool,
+
+        /// Remove HeliosDB CodeKB MCP and hook entries while preserving user entries.
+        #[arg(long, default_value_t = false)]
+        remove: bool,
+
+        /// Non-interactive flag accepted for scripted installs.
+        #[arg(long, default_value_t = false)]
+        yes: bool,
+    },
+
+    /// Inspect, search, resume, or purge the per-project Context Mode store.
+    Context {
+        #[command(subcommand)]
+        action: ContextAction,
     },
 
     /// Emit or update a compact AGENTS.md routing block from the KB atlas.
@@ -468,6 +527,52 @@ enum Commands {
     Config {
         #[command(subcommand)]
         action: ConfigAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum ContextAction {
+    /// Show context-window byte/token savings and store statistics.
+    Stats {
+        #[arg(long)]
+        source: Option<PathBuf>,
+        #[arg(long)]
+        session: Option<String>,
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Search stored sandbox outputs, indexed docs, or session timeline.
+    Search {
+        #[arg(long)]
+        source: Option<PathBuf>,
+        #[arg(long = "query")]
+        queries: Vec<String>,
+        #[arg(long, default_value = "worktree")]
+        scope: String,
+        #[arg(long, value_name = "HANDLE")]
+        handle: Option<String>,
+        #[arg(long, default_value_t = 0)]
+        offset: usize,
+        #[arg(long, default_value_t = false)]
+        timeline: bool,
+    },
+    /// Render the compact session compaction state block or inspect one event by seq.
+    Resume {
+        #[arg(long)]
+        source: Option<PathBuf>,
+        #[arg(long)]
+        session: Option<String>,
+        #[arg(long)]
+        seq: Option<u64>,
+    },
+    /// Purge stale or all stored context sources, events, and spool files.
+    Purge {
+        #[arg(long)]
+        source: Option<PathBuf>,
+        #[arg(long)]
+        older_than_days: Option<u64>,
+        #[arg(long, default_value_t = false)]
+        all: bool,
     },
 }
 
@@ -705,12 +810,47 @@ async fn main() -> Result<()> {
             branch,
             mcp_url,
             hygiene,
+            json,
         } => doctor(
             source.as_deref(),
             branch.as_deref(),
             mcp_url.as_deref(),
             hygiene,
+            json,
         ),
+        Commands::Hook {
+            agent,
+            tool_prefix,
+            context_dir,
+        } => {
+            hooks::run_hook_cli(&agent, tool_prefix.as_deref(), context_dir.as_deref());
+            Ok(())
+        }
+        Commands::Setup {
+            agents,
+            source,
+            http_url,
+            no_hooks,
+            dry_run,
+            remove,
+            yes: _,
+        } => {
+            let ws = match source {
+                Some(p) => p,
+                None => std::env::current_dir().context("resolve cwd for setup")?,
+            };
+            let report = setup::run_setup(&setup::SetupOptions {
+                agents,
+                source: ws,
+                http_url,
+                no_hooks,
+                dry_run,
+                remove,
+            })?;
+            setup::print_setup_report(&report);
+            Ok(())
+        }
+        Commands::Context { action } => context_cli(action),
         Commands::EmitAgentsMd {
             source,
             kb,
@@ -2083,16 +2223,137 @@ fn init(
     Ok(())
 }
 
+fn context_cli(action: ContextAction) -> Result<()> {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    match action {
+        ContextAction::Stats {
+            source,
+            session,
+            json,
+        } => {
+            let ws = source.unwrap_or(cwd);
+            let store = ctx_store::ContextStore::open_for_workspace(&ws)?;
+            let sid = store.resolve_session_id(session.as_deref(), None);
+            let stats = store.compute_stats(&sid, "cli")?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&stats)?);
+            } else {
+                println!("{}", stats.report);
+            }
+            Ok(())
+        }
+        ContextAction::Search {
+            source,
+            queries,
+            scope,
+            handle,
+            offset,
+            timeline,
+        } => {
+            let ws = source.unwrap_or(cwd);
+            let worktree = ws
+                .canonicalize()
+                .unwrap_or_else(|_| ws.clone())
+                .to_string_lossy()
+                .into_owned();
+            let store = ctx_store::ContextStore::open_for_workspace(&ws)?;
+            let sid = store.resolve_session_id(None, None);
+            let sort = if timeline { "timeline" } else { "relevance" };
+            let resp = store.search(ctx_store::SearchRequest {
+                session_id: &sid,
+                worktree: &worktree,
+                queries: &queries,
+                scope: &scope,
+                source: handle.as_deref(),
+                offset,
+                sort,
+                after: None,
+            })?;
+            println!("{}", resp.text);
+            Ok(())
+        }
+        ContextAction::Resume {
+            source,
+            session,
+            seq,
+        } => {
+            let ws = source.unwrap_or(cwd);
+            let store = ctx_store::ContextStore::open_for_workspace(&ws)?;
+            let sid = store.resolve_session_id(session.as_deref(), None);
+            if let Some(target_seq) = seq {
+                match store.read_event_by_seq(&sid, target_seq)? {
+                    Some(ev) => println!("{}", ev.body),
+                    None => bail!("no event #{target_seq} found for session `{sid}`"),
+                }
+            } else {
+                let events = store.read_session_events(&sid)?;
+                let sources = store.list_session_sources(&sid, 20)?;
+                let turn = events.iter().map(|e| e.turn).max().unwrap_or(0);
+                println!(
+                    "{}",
+                    session_memory::render_session_state(&sid, &events, &sources, turn, "")
+                );
+            }
+            Ok(())
+        }
+        ContextAction::Purge {
+            source,
+            older_than_days,
+            all,
+        } => {
+            let ws = source.unwrap_or(cwd);
+            let store = ctx_store::ContextStore::open_for_workspace(&ws)?;
+            let report = store.purge(older_than_days, all)?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+            Ok(())
+        }
+    }
+}
+
 fn doctor(
     source: Option<&std::path::Path>,
     branch: Option<&str>,
     mcp_url: Option<&str>,
     hygiene: bool,
+    as_json: bool,
 ) -> Result<()> {
     let cfg_path = Config::path()?;
     let cfg = Config::load_or_default()?;
     let cache_dir = embedder::resolve_cache_dir();
     let (cache_state, cache_path) = embedder::inspect_cache_dir_status(&cache_dir);
+    let canonical_opt = source
+        .map(|s| {
+            s.canonicalize().with_context(|| {
+                format!(
+                    "source path `{}` must exist and be canonicalisable",
+                    s.display()
+                )
+            })
+        })
+        .transpose()?;
+    let agents = setup::inspect_agents_for_doctor(canonical_opt.as_deref());
+    let ctx_ws = canonical_opt
+        .clone()
+        .or_else(|| std::env::current_dir().ok());
+    let ctx_stats = ctx_ws.as_deref().and_then(|ws| {
+        let store = ctx_store::ContextStore::open_for_workspace(ws).ok()?;
+        let sid = store.resolve_session_id(None, None);
+        store.compute_stats(&sid, "doctor").ok()
+    });
+
+    if as_json {
+        let payload = serde_json::json!({
+            "version": env!("CARGO_PKG_VERSION"),
+            "config_path": cfg_path.display().to_string(),
+            "default_mode": cfg.default_mode.as_str(),
+            "model_cache": { "path": cache_path, "state": cache_state },
+            "source": canonical_opt.as_ref().map(|p| p.display().to_string()),
+            "agents": agents,
+            "context_store": ctx_stats,
+        });
+        println!("{}", serde_json::to_string_pretty(&payload)?);
+        return Ok(());
+    }
 
     println!("binary : heliosdb-codekb-mcp {}", env!("CARGO_PKG_VERSION"));
     println!("config : {}", cfg_path.display());
@@ -2111,18 +2372,39 @@ fn doctor(
             .unwrap_or_else(|| "(default 128 in discrete/compact mode)".to_string())
     );
 
-    if let Some(s) = source {
-        let canonical = s.canonicalize().with_context(|| {
-            format!(
-                "source path `{}` must exist and be canonicalisable",
-                s.display()
-            )
-        })?;
+    if let Some(ref stats) = ctx_stats {
+        println!(
+            "context: project={} sources={} events={} spool={} saved={}B ({:.1}%)",
+            stats.project_key,
+            stats.source_count,
+            stats.event_count,
+            stats.pending_spool_count,
+            stats.project.saved_bytes,
+            stats.project.reduction_pct
+        );
+    }
+
+    println!("agents :");
+    for a in &agents {
+        if a.installed || a.mcp_registered || a.hooks_registered {
+            println!(
+                "         {:<12} mcp={} hooks={}",
+                a.agent,
+                if a.mcp_registered { "ok" } else { "no" },
+                if a.hooks_registered { "ok" } else { "no" }
+            );
+            if let Some(ref w) = a.warning {
+                println!("         WARN: {w}");
+            }
+        }
+    }
+
+    if let Some(ref canonical) = canonical_opt {
         let resolved_branch = branch
-            .map(|b| kb::resolve_branch_arg(Some(b), Some(&canonical)))
+            .map(|b| kb::resolve_branch_arg(Some(b), Some(canonical)))
             .transpose()?;
         println!("source : {}", canonical.display());
-        match lookup_kb_spec(&canonical, None) {
+        match lookup_kb_spec(canonical, None) {
             Ok(spec) => {
                 println!("kb     : {}", spec.kb_dir.display());
                 println!("mode   : {}", spec.mode.as_str());
@@ -2148,7 +2430,7 @@ fn doctor(
                 print_quality_phase(&spec.kb_dir);
                 print_kb_live_stats(&spec.kb_dir, resolved_branch.as_deref());
                 if hygiene {
-                    print_doctor_hygiene(&canonical, &spec.kb_dir, resolved_branch.as_deref());
+                    print_doctor_hygiene(canonical, &spec.kb_dir, resolved_branch.as_deref());
                 }
             }
             Err(_) => println!("kb     : no KB configured for {}", canonical.display()),
