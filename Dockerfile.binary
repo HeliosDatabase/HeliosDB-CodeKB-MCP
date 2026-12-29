@@ -21,7 +21,8 @@ LABEL org.opencontainers.image.title="HeliosDB CodeKB MCP" \
       org.opencontainers.image.licenses="Apache-2.0" \
       org.opencontainers.image.version="${VERSION}" \
       org.opencontainers.image.revision="${REVISION}" \
-      org.opencontainers.image.created="${CREATED}"
+      org.opencontainers.image.created="${CREATED}" \
+      io.modelcontextprotocol.server.name="io.github.HeliosDatabase/heliosdb-codekb-mcp"
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
         ca-certificates \

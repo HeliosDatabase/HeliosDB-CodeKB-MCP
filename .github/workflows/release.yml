@@ -525,11 +525,15 @@ jobs:
             VERSION=${{ steps.v.outputs.version }}
             REVISION=${{ github.sha }}
             CREATED=${{ steps.v.outputs.created }}
+          labels: |
+            io.modelcontextprotocol.server.name=io.github.HeliosDatabase/heliosdb-codekb-mcp
           annotations: |
             index:org.opencontainers.image.source=https://github.com/${{ github.repository }}
             index:org.opencontainers.image.description=HeliosDB CodeKB MCP — local code+docs knowledge-base MCP server powered by HeliosDB-Nano
             index:org.opencontainers.image.licenses=Apache-2.0
             index:org.opencontainers.image.version=${{ steps.v.outputs.version }}
+            index:io.modelcontextprotocol.server.name=io.github.HeliosDatabase/heliosdb-codekb-mcp
+            manifest:io.modelcontextprotocol.server.name=io.github.HeliosDatabase/heliosdb-codekb-mcp
 
       - name: Smoke test the pushed image
         run: |
@@ -654,7 +658,8 @@ jobs:
     if: >-
       ${{ !cancelled()
           && needs.create-release.result == 'success'
-          && needs.publish-npm.result == 'success'
+          && (needs.publish-npm.result == 'success'
+              || (github.event_name == 'workflow_dispatch' && !inputs.publish_npm))
           && (needs.docker-image.result == 'success' || needs.docker-image.result == 'skipped')
           && (github.event_name == 'push'
               || (github.event_name == 'workflow_dispatch' && inputs.publish_mcp_registry)) }}
