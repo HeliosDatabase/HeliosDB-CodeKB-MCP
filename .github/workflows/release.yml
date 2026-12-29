@@ -618,7 +618,7 @@ jobs:
             install -m 0755 "dist/${asset}" "${dir}/heliosdb-codekb-mcp"
           done
           node --check npm/bin/heliosdb-codekb-mcp.js
-          HELIOSDB_CODEKB_BIN="$PWD/dist/heliosdb-codekb-mcp-linux-x86_64" \
+          HELIOSDB_CODEKB_BIN="$PWD/npm/platforms/linux-x64/bin/heliosdb-codekb-mcp" \
             node npm/bin/heliosdb-codekb-mcp.js --version | grep -F "$VERSION"
 
       - name: Dry-run npm pack
@@ -643,8 +643,13 @@ jobs:
 
   publish-mcp-registry:
     name: Publish to Official MCP Registry
-    needs: [create-release, publish-npm]
-    if: ${{ !cancelled() && needs.create-release.result == 'success' && github.event_name == 'push' }}
+    needs: [create-release, publish-npm, docker-image]
+    if: >-
+      ${{ !cancelled()
+          && needs.create-release.result == 'success'
+          && needs.publish-npm.result == 'success'
+          && needs.docker-image.result == 'success'
+          && github.event_name == 'push' }}
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -671,6 +676,12 @@ jobs:
 
       - name: Authenticate & publish server.json
         run: |
+          for _ in $(seq 1 12); do
+            if curl -fsS "https://registry.npmjs.org/@heliosdb/codekb-mcp/${VERSION}" >/dev/null 2>&1; then
+              break
+            fi
+            sleep 5
+          done
           ./mcp-publisher login github-oidc
           ./mcp-publisher publish
 

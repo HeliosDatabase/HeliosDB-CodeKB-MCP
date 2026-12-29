@@ -186,7 +186,7 @@ impl Drop for ServerFixture {
 }
 
 #[test]
-fn default_surface_exposes_ten_discrete_tools() {
+fn default_surface_exposes_sixteen_discrete_tools() {
     let s = ServerFixture::spawn(None, None);
     let payload = s.list_raw();
     let tools = payload["result"]["tools"].as_array().expect("tools array");
@@ -207,8 +207,14 @@ fn default_surface_exposes_ten_discrete_tools() {
             "index_repository",
             "refresh_git_changes",
             "get_kb_status",
+            "run_sandbox",
+            "batch_execute",
+            "index_content",
+            "search_context",
+            "resume_session",
+            "get_context_stats",
         ],
-        "fresh serve defaults must advertise the 10 orthogonal discrete tools; got {names:?}"
+        "fresh serve defaults must advertise the 16 orthogonal discrete tools; got {names:?}"
     );
     for tool in tools {
         let name = tool["name"].as_str().unwrap();
@@ -229,6 +235,70 @@ fn default_surface_exposes_ten_discrete_tools() {
         );
         assert!(tool["annotations"]["readOnlyHint"].is_boolean());
         assert_schema_property_docs(&tool["inputSchema"], name);
+    }
+}
+
+#[test]
+fn codekb_profile_exposes_ten_static_tools() {
+    let s = ServerFixture::spawn(Some("codekb"), Some("none"));
+    let names = s.list_tool_names();
+    assert_eq!(
+        names,
+        vec![
+            "search_code_hybrid",
+            "search_graph_context",
+            "lookup_file_or_doc",
+            "get_symbol_definition",
+            "find_symbol_references",
+            "get_call_hierarchy",
+            "diff_ast",
+            "index_repository",
+            "refresh_git_changes",
+            "get_kb_status",
+        ]
+    );
+}
+
+#[test]
+fn mcp_resources_list_and_read() {
+    let s = ServerFixture::spawn(None, None);
+    let list_resp: serde_json::Value = ureq::post(&s.url())
+        .send_json(serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "resources/list",
+            "params": {}
+        }))
+        .expect("POST resources/list")
+        .into_json()
+        .expect("parse resources/list");
+    let uris: Vec<&str> = list_resp["result"]["resources"]
+        .as_array()
+        .expect("resources array")
+        .iter()
+        .filter_map(|r| r["uri"].as_str())
+        .collect();
+    for expected in [
+        "helios://atlas",
+        "helios://doc-drift",
+        "helios://session-state",
+        "helios://context-stats",
+    ] {
+        assert!(uris.contains(&expected), "missing {expected} in {uris:?}");
+        let read_resp: serde_json::Value = ureq::post(&s.url())
+            .send_json(serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "resources/read",
+                "params": { "uri": expected }
+            }))
+            .expect("POST resources/read")
+            .into_json()
+            .expect("parse resources/read");
+        assert!(
+            read_resp["result"]["contents"][0]["text"].is_string(),
+            "resource {expected} missing text content: {read_resp}"
+        );
     }
 }
 

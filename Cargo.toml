@@ -1,6 +1,6 @@
 [package]
 name = "heliosdb-codekb-mcp"
-version = "0.4.1"
+version = "0.5.0"
 edition = "2021"
 rust-version = "1.88"
 description = "Local MCP server for code+docs knowledge bases, embedding HeliosDB-Nano as a library."

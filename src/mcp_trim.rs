@@ -34,8 +34,11 @@ use serde_json::Value as JsonValue;
 /// what the agent *sees* and therefore caches per turn.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Profile {
-    /// Default Glama Grade A surface: 10 orthogonal `verb_noun` discrete tools.
+    /// Default Glama Grade A surface: 16 orthogonal `verb_noun` tools
+    /// (10 CodeKB graph/LSP tools + 6 Context Mode sandbox/store/session tools).
     Discrete,
+    /// Original 10 static CodeKB tools without sandbox/context tools.
+    Codekb,
     /// Agent sees only the plugin's distilled wrappers + `heliosdb_query`.
     /// Smallest legacy tool-surface; targets the bench's "broad-scan" workload
     /// where the wrappers cover the question shape.
@@ -51,11 +54,12 @@ impl Profile {
     pub fn parse(s: &str) -> Result<Self, String> {
         match s {
             "discrete" => Ok(Profile::Discrete),
+            "codekb" => Ok(Profile::Codekb),
             "minimal" => Ok(Profile::Minimal),
             "standard" => Ok(Profile::Standard),
             "full" => Ok(Profile::Full),
             other => Err(format!(
-                "invalid profile `{other}` (expected discrete|minimal|standard|full)"
+                "invalid profile `{other}` (expected discrete|codekb|minimal|standard|full)"
             )),
         }
     }
@@ -63,6 +67,7 @@ impl Profile {
     pub fn as_str(self) -> &'static str {
         match self {
             Profile::Discrete => "discrete",
+            Profile::Codekb => "codekb",
             Profile::Minimal => "minimal",
             Profile::Standard => "standard",
             Profile::Full => "full",
@@ -74,6 +79,7 @@ impl Profile {
     pub fn allows(self, tool_name: &str) -> bool {
         match self {
             Profile::Discrete => crate::discrete_tools::is_discrete_tool(tool_name),
+            Profile::Codekb => crate::discrete_tools::is_codekb_only_tool(tool_name),
             Profile::Full => true,
             Profile::Minimal => MINIMAL_ALLOW.contains(&tool_name),
             Profile::Standard => STANDARD_ALLOW.contains(&tool_name),
@@ -394,7 +400,7 @@ mod tests {
 
     #[test]
     fn profile_parse_round_trip() {
-        for s in ["discrete", "minimal", "standard", "full"] {
+        for s in ["discrete", "codekb", "minimal", "standard", "full"] {
             assert_eq!(Profile::parse(s).unwrap().as_str(), s);
         }
         assert!(Profile::parse("bogus").is_err());

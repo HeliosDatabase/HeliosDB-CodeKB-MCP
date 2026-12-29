@@ -297,7 +297,7 @@ fn mcp_2026_07_28_discover_headers_405_and_discrete_tools() {
         .unwrap();
     assert_eq!(init_25["result"]["protocolVersion"], "2025-11-25");
 
-    // 4. server/discover returns deterministic 10-tool discovery metadata
+    // 4. server/discover returns deterministic 16-tool discovery metadata
     let disc: serde_json::Value = ureq::post(&s.url("/mcp"))
         .set("MCP-Protocol-Version", "2026-07-28")
         .set("Mcp-Method", "server/discover")
@@ -311,7 +311,7 @@ fn mcp_2026_07_28_discover_headers_405_and_discrete_tools() {
         .into_json()
         .unwrap();
     assert_eq!(disc["result"]["protocolVersion"], "2026-07-28");
-    assert_eq!(disc["result"]["toolCount"], 10);
+    assert_eq!(disc["result"]["toolCount"], 16);
     assert!(disc["result"]["instructions"]
         .as_str()
         .is_some_and(|s| s.contains("lookup_file_or_doc") && s.contains("search_graph_context")));

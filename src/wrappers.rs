@@ -310,7 +310,6 @@ pub const MEGA_TOOL_NAME: &str = "helios";
 /// payload stays under ~500 bytes regardless of how many sub-actions
 /// the plugin and engine expose.
 pub fn mega_tool_descriptor() -> JsonValue {
-    let plugin_actions = plugin_action_names().join(", ");
     let mut action_enum = vec![
         "ask",
         "repo_summary",
@@ -326,6 +325,12 @@ pub fn mega_tool_descriptor() -> JsonValue {
         "doc_drift",
         "git_summary",
         "symbol_card",
+        "run_sandbox",
+        "batch_execute",
+        "index_content",
+        "search_context",
+        "resume_session",
+        "get_context_stats",
         "query",
         "hybrid_search",
         "graphrag_search",
@@ -341,9 +346,7 @@ pub fn mega_tool_descriptor() -> JsonValue {
     ]);
     let mut tool = json!({
         "name": MEGA_TOOL_NAME,
-        "description": format!(
-            "Local code & docs KB operations. Set action and args. Plugin: {plugin_actions}. Engine: query, hybrid_search, graphrag_search, lsp_definition, lsp_references, lsp_call_hierarchy, lsp_hover, lsp_document_symbols, ast_diff, branch_list, branch_diff. Call list_actions for schemas."
-        ),
+        "description": "Local code+docs KB & context-mode ops. Set action and args. CodeKB: ask, repo_summary, file_lookup, doc_lookup, outline_first, doc_drill, atlas, doc_drift, git_summary, symbol_card. Context: run_sandbox, batch_execute, index_content, search_context, resume_session, get_context_stats. Engine: query, hybrid_search, graphrag_search, lsp_*, ast_diff, branch_*. Call list_actions for schemas.".to_string(),
         "inputSchema": {
             "type": "object",
             "required": ["action"],
@@ -362,13 +365,6 @@ pub fn mega_tool_descriptor() -> JsonValue {
     });
     crate::tool_meta::decorate_tool(&mut tool);
     tool
-}
-
-fn plugin_action_names() -> Vec<&'static str> {
-    PLUGIN_TOOLS
-        .iter()
-        .map(|tool| tool.name.trim_start_matches("helios_"))
-        .collect()
 }
 
 /// Translate a plugin wrapper or engine tool name into the
@@ -401,6 +397,13 @@ pub fn resolve_action_name(action: &str) -> Option<&'static str> {
         "doc_drift" | "drift" => Some("helios_doc_drift"),
         "git_summary" => Some("helios_git_summary"),
         "symbol_card" => Some("helios_symbol_card"),
+        // Context-mode discrete tools (v0.5.0).
+        "run_sandbox" => Some("run_sandbox"),
+        "batch_execute" => Some("batch_execute"),
+        "index_content" => Some("index_content"),
+        "search_context" => Some("search_context"),
+        "resume_session" => Some("resume_session"),
+        "get_context_stats" => Some("get_context_stats"),
         // Engine read-only tools we want exposed under the mega-tool.
         "query" => Some("heliosdb_query"),
         "hybrid_search" => Some("heliosdb_hybrid_search"),
@@ -478,6 +481,15 @@ pub fn list_actions_payload() -> JsonValue {
     ];
     for (a, d) in engine_actions {
         entries.push(json!({"action": a, "description": d, "input_schema": "see engine tool"}));
+    }
+    for t in crate::discrete_tools::DISCRETE_TOOLS {
+        if crate::discrete_tools::is_context_tool(t.name) {
+            entries.push(json!({
+                "action": t.name,
+                "description": t.description,
+                "input_schema": (t.input_schema)(),
+            }));
+        }
     }
     json!({"actions": entries})
 }

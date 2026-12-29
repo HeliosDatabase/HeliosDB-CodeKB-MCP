@@ -19,7 +19,9 @@ It is strongest on monorepos and portfolio-scale work where the agent
 would otherwise repeatedly rediscover the same architecture, docs, and
 file map.
 
-**Current release (`0.4.1` / HeliosDB-Nano 5.3.1):** Builds on the `0.4.0` / `HeliosDB-Nano 5.3.1` engine foundation with **prose & mixed-corpus parity** (`helios_ask` v2 hybrid BM25 + dense vector `DocChunk` RRF fusion with `max_chunks_per_doc` diversity and a hard 24 KiB card byte budget), **inherited YAML frontmatter** (`doc_meta` on every chunk + bounded `content_mode` / `line_range` lookups), **breadcrumb chunking + operational `Artifact` / `DOC_LINKS_TO` fan-out**, **unified PageRank KB `atlas` + `emit-agents-md`**, **stale-doc `doc_drift` detection**, **multilingual ONNX presets** (`--embed-model multilingual-e5-small`), **native `.sh`/`.bash`/`.zsh` AST indexing**, **zero-copy Git worktree CoW branch views** (`--branch auto --git-changed`, branch-scoped MCP queries, and cross-branch `diff_ast` / `git_summary`), and **surface-aware MCP `2026-07-28` `instructions`** on `initialize` and `server/discover` ([`v0.4.0` benchmark report](./BENCHMARK_V040_REPORT.md), [changelog](./CHANGELOG.md)).
+**Current release (`0.5.0` / HeliosDB-Nano 5.3.1):** Combines CodeKB's AST/GraphRAG/prose engine with a clean-room **Context Mode** runtime — keeping large logs, builds, CSV/JSON/HTML payloads, and tool dumps out of the context window via a workspace-confined sandbox (`run_sandbox`, `batch_execute`, SSRF-safe `index_content`), a lock-free concurrent per-project Context Store (`search_context`), priority-decayed compaction memory (`resume_session`, `get_context_stats`), **16 discrete MCP `2026-07-28` tools** (`--profile codekb` keeps the original 10), **4 MCP resources** (`helios://atlas`, `helios://doc-drift`, `helios://session-state`, `helios://context-stats`), **native Rust fail-open lifecycle hooks** (`hook --agent claude-code|codex|gemini`), and surgical multi-agent `setup` / `context` / `doctor --json` UX ([`v0.5.0` report](./docs/V0.5.0_REPORT.md), [`v0.4.0` benchmark report](./BENCHMARK_V040_REPORT.md), [changelog](./CHANGELOG.md)).
+
+> **v0.5.0 Context-Window Savings Benchmark** (12 deterministic workloads, `bench/v050_context_savings.py`): **1,126,726 B raw → 1,067,566 B (`v0.4.1`, 5.3% saved) → 10,731 B (`v0.5.0`, 99.0% saved; ~278,998 tokens saved vs raw, ~264,208 vs `v0.4.1`)**. Native Rust `hook --agent claude-code` latency: **p50 = 9.39 ms, p95 = 9.84 ms** (20 runs). See [`docs/V0.5.0_REPORT.md`](./docs/V0.5.0_REPORT.md) for the full breakdown.
 
 ## Feature Guides & Benchmarks
 
@@ -27,6 +29,7 @@ Start here to configure and get the most out of `v0.4.0`:
 
 | Guide | What it covers |
 | --- | --- |
+| [**`v0.5.0` Release & Benchmark Report**](./docs/V0.5.0_REPORT.md) | Clean-room Context Mode architecture, 16 tools & 4 MCP resources, fail-open hooks, compaction memory, 12-workload benchmark (`-99.0%`), and hook latency (`p50 = 9.39 ms`) |
 | [**Prose & Runbook KBs**](./docs/guides/prose-and-runbook-kbs.md) | Non-Git `.gitignore`, `.heliosignore`, `>64 KiB` data-blob guard, inherited YAML `doc_meta`, bounded `content_mode`/`line_range`, breadcrumbs, `--embed-model multilingual-e5-small`, `doctor --hygiene` |
 | [**KB Atlas, Artifacts & `AGENTS.md`**](./docs/guides/atlas-artifacts-and-agents-md.md) | Operational `Artifact` extraction, `REFERENCES_ARTIFACT` & `DOC_LINKS_TO` edges, 1-call reverse fan-out, unified PageRank `atlas`, idempotent `emit-agents-md` |
 | [**Stale-Doc Drift & CI Gating**](./docs/guides/doc-drift-and-ci.md) | `--mode hybrid` Code ↔ Runbook binding, native `.sh`/`.bash`/`.zsh` AST, `drift --json --fail-on-drift` CI snippet, `doc_drift` MCP action |
@@ -110,7 +113,7 @@ cargo install heliosdb-codekb-mcp
 ```
 
 Current release:
-**[`0.4.1`](https://crates.io/crates/heliosdb-codekb-mcp)** (targeting
+**[`0.5.0`](https://crates.io/crates/heliosdb-codekb-mcp)** (targeting
 `heliosdb-nano 5.3.1`, published on crates.io, npm `@heliosdb/codekb-mcp`,
 Official MCP Registry `io.github.HeliosDatabase/heliosdb-codekb-mcp`,
 GitHub Releases, and `ghcr.io/heliosdatabase/heliosdb-codekb-mcp`).
@@ -126,7 +129,7 @@ updates are cached.
 <details>
 <summary>Alternative: pre-built binary</summary>
 
-Stripped binaries and `.sha256` checksums are attached to the `v0.4.1`
+Stripped binaries and `.sha256` checksums are attached to the `v0.5.0`
 GitHub Release for `linux-x86_64`, `linux-x86_64-manylinux_2_28`
 (verified `max GLIBC <= 2.28` for RHEL 8+ / AlmaLinux 8+ / Oracle Linux 8+),
 `linux-aarch64`, `macos-aarch64` (Apple Silicon with ONNX `code-embed`),
@@ -136,11 +139,11 @@ and use BM25 + lexical ranking):
 
 ```bash
 curl -L \
-  https://github.com/HeliosDatabase/HeliosDB-CodeKB-MCP/releases/download/v0.4.1/heliosdb-codekb-mcp-linux-x86_64 \
+  https://github.com/HeliosDatabase/HeliosDB-CodeKB-MCP/releases/download/v0.5.0/heliosdb-codekb-mcp-linux-x86_64 \
   -o ~/.local/bin/heliosdb-codekb-mcp
 chmod +x ~/.local/bin/heliosdb-codekb-mcp
 # Optional but recommended: verify against the release .sha256 asset
-curl -sL https://github.com/HeliosDatabase/HeliosDB-CodeKB-MCP/releases/download/v0.4.1/heliosdb-codekb-mcp-linux-x86_64.sha256
+curl -sL https://github.com/HeliosDatabase/HeliosDB-CodeKB-MCP/releases/download/v0.5.0/heliosdb-codekb-mcp-linux-x86_64.sha256
 ```
 
 </details>
@@ -158,13 +161,13 @@ docker run -d --name helios-codekb \
   -v /abs/path/to/your/project:/workspace:ro \
   -v helios-codekb:/data \
   -e HELIOS_AUTO_INGEST=1 \
-  ghcr.io/heliosdatabase/heliosdb-codekb-mcp:0.4.1
+  ghcr.io/heliosdatabase/heliosdb-codekb-mcp:0.5.0
 
 # Or run stdio MCP directly against a pre-indexed /data volume:
 docker run --rm -i \
   -v /abs/path/to/your/project:/workspace:ro \
   -v helios-codekb:/data \
-  ghcr.io/heliosdatabase/heliosdb-codekb-mcp:0.4.1 serve
+  ghcr.io/heliosdatabase/heliosdb-codekb-mcp:0.5.0 serve
 ```
 
 </details>
@@ -231,16 +234,21 @@ intentionally and only on a trusted network.
 }
 ```
 
-By default (`mega_tool = false`), the server advertises the **10 discrete
-orthogonal tools** (`search_code_hybrid`, `search_graph_context`,
-`lookup_file_or_doc`, `get_symbol_definition`, `find_symbol_references`,
-`get_call_hierarchy`, `diff_ast`, `index_repository`,
-`refresh_git_changes`, `get_kb_status`) with strict JSON Schema 2020-12
-`inputSchema`/`outputSchema` and MCP annotations. Pass
-`--legacy-compact-tool` (or `--mega-tool`) if a legacy caller expects the
-single `helios(action, args)` dispatcher.
+By default (`mega_tool = false`), the server advertises **16 discrete
+orthogonal tools** — the 10 CodeKB tools (`search_code_hybrid`,
+`search_graph_context`, `lookup_file_or_doc`, `get_symbol_definition`,
+`find_symbol_references`, `get_call_hierarchy`, `diff_ast`,
+`index_repository`, `refresh_git_changes`, `get_kb_status`) plus the
+6 Context Mode tools (`run_sandbox`, `batch_execute`, `index_content`,
+`search_context`, `resume_session`, `get_context_stats`) — and **4 MCP
+resources** (`helios://atlas`, `helios://doc-drift`,
+`helios://session-state`, `helios://context-stats`) with strict JSON Schema
+2020-12 `inputSchema`/`outputSchema` and MCP annotations. Pass
+`--profile codekb` to expose only the 10 static CodeKB tools, or
+`--legacy-compact-tool` (`--mega-tool`) for the single `helios(action, args)`
+dispatcher.
 
-#### Default 10-tool MCP surface
+#### Default 16-tool MCP surface
 
 | Tool | Purpose | Read-only |
 |---|---|---|
@@ -254,16 +262,23 @@ single `helios(action, args)` dispatcher.
 | `index_repository` | Index or re-index workspace directory (path-boundary checked) | No |
 | `refresh_git_changes` | Incremental git-diff delta re-index (path-boundary checked) | No |
 | `get_kb_status` | KB health, indexed file/symbol counts, Nano `5.3.1` & cache stats | Yes |
+| `run_sandbox` | Workspace-confined script/command runner; auto-indexes `> 16 KiB` outputs | No |
+| `batch_execute` | Multi-command runner under one shared deadline with deduped queries | No |
+| `index_content` | Losslessly indexes pasted text, HTML, JSON arrays, or SSRF-safe URLs | No |
+| `search_context` | BM25, JSON-row, timeline, card, or ordered byte read-back over Context Store | Yes |
+| `resume_session` | Restores oversized `<codekb_session_state>` items by `#seq` pointer | Yes |
+| `get_context_stats` | Per-project raw vs returned bytes, savings %, sources, and lost bets | Yes |
 
 #### Choosing your MCP tool surface
 
 Both `initialize` and `server/discover` automatically emit surface-aware `instructions` matching the active mode:
 
-| Surface | Flag / config | `tools/list` size (`Lite`) | Best for |
-| --- | --- | ---: | --- |
-| **`discrete`** *(default)* | *(none)* or `--profile discrete` | `22,007 B` (10 tools) | Strict JSON Schema 2020-12 clients, MCP registries, modern cloud agents, and direct MCP worktree refresh/diff |
-| **Legacy compact** | `--legacy-compact-tool` (`--mega-tool`) | **`1,381 B`** (1 tool) | Small/local models (`7B–32B`) and native `ask` / `atlas` / `doc_drift` / `symbol_card` / `git_summary` actions |
-| **`standard` / `minimal` / `full`** | `--profile <name>` | `~19.8 KB`+ | Per-tool schemas for `helios_*` wrappers plus optional engine LSP/SQL/branch tools |
+| Surface | Flag / config | Best for |
+| --- | --- | --- |
+| **`discrete`** *(default)* | *(none)* or `--profile discrete` (16 tools + 4 resources) | Full CodeKB + Context Mode with strict JSON Schema 2020-12 clients and MCP registries |
+| **`codekb`** | `--profile codekb` (10 tools + 2 resources) | Static CodeKB-only surface when you don't want sandbox/context tools |
+| **Legacy compact** | `--legacy-compact-tool` (`--mega-tool`, 1 tool) | Small/local models (`7B–32B`); exposes both CodeKB and Context actions (`1,381 B` baseline in `v0.4.1`) |
+| **`standard` / `minimal` / `full`** | `--profile <name>` | Per-tool schemas for `helios_*` wrappers plus optional engine LSP/SQL/branch tools |
 
 See [Agent Integration & Tool Surfaces](./docs/guides/agent-integration-and-surfaces.md) for client snippets and tuning (`--max-tool-result-bytes 3072` cuts `5`-call `mega` wire payload by `-59.5%`).
 
@@ -339,7 +354,7 @@ heliosdb-codekb-mcp status --source /abs/path/to/your/project
 ```
 
 You should see `kb-on-disk : exists` and a non-zero row count. Since `0.3.0+`
-(`0.4.1` current), `status --source <path> [--branch auto]` opens the KB read-only
+(`0.5.0` current), `status --source <path> [--branch auto]` opens the KB read-only
 (`open_read_only`) so you can inspect live row counts, CoW branches, and vector-index
 metadata even while `serve --http` is running. If `status` reports an interrupted
 ingest, just re-run `heliosdb-codekb-mcp ingest --source <path>` — the checkpoint
@@ -525,14 +540,21 @@ heliosdb-codekb-mcp <SUBCOMMAND>
            [--skip-code-refs] [--skip-code-graph]
 
   serve    --source PATH [--http <ADDR>] [--max-tool-result-bytes N]
-           [--profile discrete|minimal|standard|full]
+           [--profile discrete|codekb|minimal|standard|full]
            [--strip-tool-descriptions MODE]
            [--legacy-compact-tool | --mega-tool | --no-mega-tool]
            [--wrapper-cache-size N]
 
   status   [--source PATH] [--branch NAME|auto] [--mcp-url <URL>]
 
-  doctor   [--source PATH] [--branch NAME|auto] [--hygiene] [--mcp-url <URL>]
+  doctor   [--source PATH] [--branch NAME|auto] [--hygiene] [--mcp-url <URL>] [--json]
+
+  setup    [--agents LIST] [--source PATH] [--http-url <URL>]
+           [--no-hooks] [--dry-run] [--remove] [--yes]
+
+  hook     --agent claude-code|codex|gemini [--tool-prefix PREFIX] [--context-dir DIR]
+
+  context  stats | search | resume | purge
 
   emit-agents-md [--source PATH] [--kb PATH] [--branch NAME|auto] [--out FILE]
 
