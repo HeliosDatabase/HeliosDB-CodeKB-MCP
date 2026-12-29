@@ -38,6 +38,11 @@ on:
         required: false
         default: false
         type: boolean
+      publish_mcp_registry:
+        description: 'Publish server.json to the Official MCP Registry'
+        required: false
+        default: false
+        type: boolean
       latest:
         description: 'Also move :latest (auto = only if this is the newest non-prerelease release)'
         required: false
@@ -231,7 +236,7 @@ jobs:
             artifact: heliosdb-codekb-mcp-linux-aarch64
             manylinux: false
             cargo_args: --locked
-          - os: macos-15
+          - os: macos-26
             target: aarch64-apple-darwin
             artifact: heliosdb-codekb-mcp-macos-aarch64
             manylinux: false
@@ -386,6 +391,7 @@ jobs:
 
       - uses: actions/download-artifact@v4
         with:
+          pattern: heliosdb-codekb-mcp-*
           path: dist
           merge-multiple: true
 
@@ -648,8 +654,9 @@ jobs:
       ${{ !cancelled()
           && needs.create-release.result == 'success'
           && needs.publish-npm.result == 'success'
-          && needs.docker-image.result == 'success'
-          && github.event_name == 'push' }}
+          && (needs.docker-image.result == 'success' || needs.docker-image.result == 'skipped')
+          && (github.event_name == 'push'
+              || (github.event_name == 'workflow_dispatch' && inputs.publish_mcp_registry)) }}
     runs-on: ubuntu-24.04
     permissions:
       contents: read
