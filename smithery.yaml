@@ -13,7 +13,7 @@ startCommand:
       legacyCompactTool:
         type: boolean
         default: false
-        description: Enable legacy single helios(action, args) dispatcher instead of the 10 discrete tools.
+        description: Enable legacy single helios(action, args) dispatcher instead of the 16 discrete tools.
       maxToolResultBytes:
         type: integer
         minimum: 0
