@@ -567,7 +567,8 @@ jobs:
     needs: [create-release, attach-binaries]
     if: >-
       ${{ !cancelled() && needs.create-release.result == 'success'
-          && needs.attach-binaries.result == 'success'
+          && (needs.attach-binaries.result == 'success'
+              || (github.event_name == 'workflow_dispatch' && !inputs.build_binaries))
           && (github.event_name == 'push' || inputs.publish_npm) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
